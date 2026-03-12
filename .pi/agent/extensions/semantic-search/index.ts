@@ -256,7 +256,11 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
       text += theme.fg("dim", ` ${details.searchTimeMs}ms`);
 
       if (details.indexStats && details.indexStats.filesIndexed > 0) {
-        text += theme.fg("dim", ` (indexed ${details.indexStats.filesIndexed} files, ${details.indexStats.symbolsIndexed} symbols)`);
+        const s = details.indexStats;
+        const reuseInfo = s.symbolsReused > 0
+          ? `, ${s.symbolsReused} reused, ${s.symbolsEmbedded} embedded`
+          : "";
+        text += theme.fg("dim", ` (indexed ${s.filesIndexed} files, ${s.symbolsIndexed} symbols${reuseInfo})`);
       }
 
       if (expanded) {

@@ -5,7 +5,7 @@
 
 use rusqlite::{params, Connection, Result as SqlResult};
 use simsimd::SpatialSimilarity;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 const SCHEMA_VERSION: i32 = 4;
@@ -274,6 +274,31 @@ impl SearchDB {
             symbol_count,
             file_count,
         })
+    }
+
+    /// Get existing symbol embeddings for a set of files.
+    ///
+    /// Returns a map from embedding_text → embedding blob for all symbols
+    /// in the given files. Used for incremental re-indexing: if a symbol's
+    /// embedding_text hasn't changed, its embedding vector can be reused.
+    pub fn get_symbol_embeddings_for_files(
+        &self,
+        file_paths: &[&str],
+    ) -> SqlResult<HashMap<String, Vec<u8>>> {
+        let mut map = HashMap::new();
+        for path in file_paths {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT embedding_text, embedding FROM symbols WHERE file_path = ?",
+            )?;
+            let rows = stmt.query_map(params![path], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (text, emb) = row?;
+                map.insert(text, emb);
+            }
+        }
+        Ok(map)
     }
 
     /// Begin a transaction on the underlying connection.

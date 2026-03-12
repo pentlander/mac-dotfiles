@@ -1,0 +1,28 @@
+# Stow defaults
+RCS
+\.+,v
+
+CVS
+\.\#.*
+
+\.cvsignore
+
+\.svn
+_darcs
+\.hg
+
+\.git
+\.gitignore
+\.gitmodules
+
+README.*
+INSTALL.*
+COPYING.*
+LICENSE.*
+CHANGELOG.*
+NEWS
+TODO
+AUTHORS
+
+# Project-specific
+^\.code-search-cache$

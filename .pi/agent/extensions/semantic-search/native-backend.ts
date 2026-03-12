@@ -29,6 +29,19 @@ interface NativeAddon {
       signature?: string | null;
     }>,
   ): void;
+  indexSymbolsIncremental(
+    symbols: Array<{
+      embeddingText: string;
+      filePath: string;
+      name: string;
+      kind: string;
+      language: string;
+      line: number;
+      endLine?: number | null;
+      signature?: string | null;
+    }>,
+    filePaths: string[],
+  ): { reused: number; embedded: number };
   search(
     queries: string[],
     topK: number,
@@ -175,6 +188,29 @@ export class NativeBackend {
         if (c.signature != null) s.signature = c.signature;
         return s;
       }),
+    );
+  }
+
+  indexSymbolsIncremental(
+    chunks: ChunkInfo[],
+    filePaths: string[],
+  ): { reused: number; embedded: number } {
+    if (chunks.length === 0 && filePaths.length === 0) return { reused: 0, embedded: 0 };
+    return this.native.indexSymbolsIncremental(
+      chunks.map((c) => {
+        const s: any = {
+          embeddingText: c.embeddingText,
+          filePath: c.filePath,
+          name: c.name,
+          kind: c.kind,
+          language: c.language,
+          line: c.line,
+        };
+        if (c.endLine != null) s.endLine = c.endLine;
+        if (c.signature != null) s.signature = c.signature;
+        return s;
+      }),
+      filePaths,
     );
   }
 

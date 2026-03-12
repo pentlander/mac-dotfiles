@@ -333,6 +333,142 @@ pub fn index_symbols(symbols: Vec<SymbolInput>) -> napi::Result<()> {
     })
 }
 
+// ── Incremental indexing ────────────────────────────────────────────────
+
+#[napi(object)]
+pub struct IncrementalStats {
+    pub reused: i32,
+    pub embedded: i32,
+}
+
+/// Incrementally index symbols, reusing embeddings for unchanged signatures.
+///
+/// For each file in `file_paths`:
+///   1. Loads existing (embedding_text → embedding) from DB
+///   2. Partitions new symbols into reusable (same embedding_text) vs. need-embedding
+///   3. Embeds only truly new/changed symbols
+///   4. Deletes old symbols, inserts all (reused + new) in one transaction
+///
+/// Embeddings never cross the FFI boundary — reuse happens entirely in Rust.
+#[napi]
+pub fn index_symbols_incremental(
+    symbols: Vec<SymbolInput>,
+    file_paths: Vec<String>,
+) -> napi::Result<IncrementalStats> {
+    with_state(|state| {
+        if symbols.is_empty() && file_paths.is_empty() {
+            return Ok(IncrementalStats { reused: 0, embedded: 0 });
+        }
+
+        // 1. Load existing embeddings for the files being updated (read-only)
+        let existing = {
+            let db = state
+                .db
+                .as_ref()
+                .ok_or_else(|| napi::Error::from_reason("DB not opened. Call open_db() first."))?;
+            let path_refs: Vec<&str> = file_paths.iter().map(|s| s.as_str()).collect();
+            db.get_symbol_embeddings_for_files(&path_refs)
+                .map_err(|e| napi::Error::from_reason(format!("DB error: {}", e)))?
+        };
+
+        // 2. Partition: reuse existing embeddings vs. need new ones
+        let mut reusable_indices: Vec<usize> = Vec::new();
+        let mut need_embedding_indices: Vec<usize> = Vec::new();
+
+        for (i, sym) in symbols.iter().enumerate() {
+            if existing.contains_key(&sym.embedding_text) {
+                reusable_indices.push(i);
+            } else {
+                need_embedding_indices.push(i);
+            }
+        }
+
+        let reused_count = reusable_indices.len() as i32;
+        let embedded_count = need_embedding_indices.len() as i32;
+
+        // 3. Embed only truly new/changed symbols
+        let new_embeddings: Vec<Vec<f32>> = if !need_embedding_indices.is_empty() {
+            let texts: Vec<String> = need_embedding_indices
+                .iter()
+                .map(|&i| symbols[i].embedding_text.clone())
+                .collect();
+            embed_internal(&mut state.model, &state.tokenizer, &texts, false)?
+        } else {
+            Vec::new()
+        };
+
+        // 4. Delete old symbols for these files, then insert all in one transaction
+        let db = state
+            .db
+            .as_mut()
+            .ok_or_else(|| napi::Error::from_reason("DB not opened. Call open_db() first."))?;
+        let tx = db
+            .transaction()
+            .map_err(|e| napi::Error::from_reason(format!("DB error: {}", e)))?;
+
+        for path in &file_paths {
+            tx.execute(
+                "DELETE FROM symbols WHERE file_path = ?",
+                rusqlite::params![path],
+            )
+            .map_err(|e| napi::Error::from_reason(format!("DB error: {}", e)))?;
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO symbols (file_path, line, name, kind, language, end_line, signature, embedding_text, embedding)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .map_err(|e| napi::Error::from_reason(format!("DB error: {}", e)))?;
+
+            // Insert reused symbols (existing embedding blobs)
+            for &i in &reusable_indices {
+                let sym = &symbols[i];
+                let emb_bytes = existing.get(&sym.embedding_text).unwrap();
+                stmt.execute(rusqlite::params![
+                    sym.file_path,
+                    sym.line,
+                    sym.name,
+                    sym.kind,
+                    sym.language,
+                    sym.end_line,
+                    sym.signature,
+                    sym.embedding_text,
+                    emb_bytes
+                ])
+                .map_err(|e| napi::Error::from_reason(format!("DB insert error: {}", e)))?;
+            }
+
+            // Insert newly embedded symbols
+            for (seq, &i) in need_embedding_indices.iter().enumerate() {
+                let sym = &symbols[i];
+                let embedding_bytes: &[u8] = bytemuck::cast_slice(new_embeddings[seq].as_slice());
+                stmt.execute(rusqlite::params![
+                    sym.file_path,
+                    sym.line,
+                    sym.name,
+                    sym.kind,
+                    sym.language,
+                    sym.end_line,
+                    sym.signature,
+                    sym.embedding_text,
+                    embedding_bytes
+                ])
+                .map_err(|e| napi::Error::from_reason(format!("DB insert error: {}", e)))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| napi::Error::from_reason(format!("DB error: {}", e)))?;
+
+        Ok(IncrementalStats {
+            reused: reused_count,
+            embedded: embedded_count,
+        })
+    })
+}
+
 /// Multi-query search with dedup, all in Rust.
 ///
 /// Embeds all queries as a batch, runs each against the DB,

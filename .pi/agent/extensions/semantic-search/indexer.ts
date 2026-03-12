@@ -30,6 +30,8 @@ export interface IndexStats {
   filesSkipped: number;
   filesDeleted: number;
   symbolsIndexed: number;
+  symbolsReused: number;
+  symbolsEmbedded: number;
   indexTimeMs: number;
   embedTimeMs: number;
 }
@@ -56,7 +58,8 @@ export async function indexDirectory(
 
   const stats: IndexStats = {
     filesScanned: 0, filesIndexed: 0, filesSkipped: 0,
-    filesDeleted: 0, symbolsIndexed: 0, indexTimeMs: 0, embedTimeMs: 0,
+    filesDeleted: 0, symbolsIndexed: 0, symbolsReused: 0, symbolsEmbedded: 0,
+    indexTimeMs: 0, embedTimeMs: 0,
   };
 
   // .gitignore handling: patterns are prefixed with their directory so that
@@ -182,17 +185,17 @@ export async function indexDirectory(
   if (signal?.aborted) return stats;
 
   const allChunks: ChunkInfo[] = allFileChunks.flatMap((f) => f.chunks);
+  const changedFilePaths = allFileChunks.map((f) => f.relPath);
 
-  // 3. Delete old symbols for changed files (1 FFI call)
-  backend.deleteFiles(allFileChunks.map((f) => f.relPath));
-
-  // 4. Embed + store all chunks (1 FFI call — the big one)
-  if (allChunks.length > 0) {
-    onProgress?.(`Embedding ${allChunks.length} symbols...`);
+  // 3+4. Incremental embed + store: reuse embeddings for unchanged signatures
+  if (allChunks.length > 0 || changedFilePaths.length > 0) {
+    onProgress?.(`Updating ${allChunks.length} symbols (reusing unchanged)...`);
     const embedStart = performance.now();
-    backend.indexSymbols(allChunks);
+    const { reused, embedded } = backend.indexSymbolsIncremental(allChunks, changedFilePaths);
     stats.embedTimeMs = Math.round(performance.now() - embedStart);
     stats.symbolsIndexed = allChunks.length;
+    stats.symbolsReused = reused;
+    stats.symbolsEmbedded = embedded;
   }
 
   if (signal?.aborted) return stats;
