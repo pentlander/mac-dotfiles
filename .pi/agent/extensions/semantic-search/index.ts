@@ -1,8 +1,9 @@
 /**
  * Semantic Code Search Extension
  *
- * Natural-language code search using CodeRankEmbed (MLX Metal GPU) + sqlite-vec.
- * All embedding and vector search runs in a native Rust addon via napi-rs.
+ * Natural-language code search using the standalone `code-search` Rust CLI.
+ * The CLI handles MLX GPU embedding, tree-sitter parsing, SQLite storage,
+ * and vector search — this extension is a thin wrapper for pi tool registration.
  */
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -13,25 +14,21 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { Text } from "@mariozechner/pi-tui";
-import { resolve, join, relative } from "node:path";
+import { resolve, relative } from "node:path";
 import { existsSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 
-import { NativeBackend } from "./native-backend.js";
-import { indexDirectory, type IndexStats } from "./indexer.js";
+const CODE_SEARCH_BIN = "code-search";
 
-const CACHE_DIR = ".code-search-cache";
-const DB_FILE = "index.db";
-
-let backend: NativeBackend | null = null;
-/** Set of repo roots we've already opened a DB for */
-const openedDbs = new Set<string>();
-
-function ensureBackend(): NativeBackend {
-  if (!backend) {
-    backend = new NativeBackend();
-  }
-  return backend;
+interface SearchResult {
+  file_path: string;
+  name: string;
+  kind: string;
+  language: string;
+  line: number;
+  end_line: number | null;
+  signature: string | null;
+  score: number;
 }
 
 function findRepoRoot(dir: string): string {
@@ -42,12 +39,21 @@ function findRepoRoot(dir: string): string {
   }
 }
 
-function ensureDb(repoRoot: string): void {
-  const b = ensureBackend();
-  if (!openedDbs.has(repoRoot)) {
-    const dbPath = join(repoRoot, CACHE_DIR, DB_FILE);
-    b.openDb(dbPath);
-    openedDbs.add(repoRoot);
+function runCodeSearch(args: string[], cwd: string): { stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync(CODE_SEARCH_BIN, args, {
+      cwd,
+      encoding: "utf-8",
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 120_000,
+    });
+    return { stdout, stderr: "" };
+  } catch (err: any) {
+    // execFileSync throws on non-zero exit — capture output
+    return {
+      stdout: err.stdout ?? "",
+      stderr: err.stderr ?? err.message ?? String(err),
+    };
   }
 }
 
@@ -78,7 +84,6 @@ export default function (pi: ExtensionAPI) {
     query: string;
     path: string;
     resultCount: number;
-    indexStats?: IndexStats;
     searchTimeMs: number;
     isError?: boolean;
   }
@@ -113,112 +118,98 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
         };
       }
 
-      const repoRoot = findRepoRoot(targetDir);
-      const pathPrefix = repoRoot !== targetDir ? relative(repoRoot, targetDir) : undefined;
-
       const searchStart = performance.now();
 
       const mkDetails = (overrides: Partial<SearchDetails> = {}): SearchDetails => ({
         query: queryLabel, path: rawPath, resultCount: 0, searchTimeMs: 0, ...overrides,
       });
 
-      // Initialize native backend
-      let b: NativeBackend;
-      try {
-        b = ensureBackend();
-        ensureDb(repoRoot);
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: "text", text: `Failed to initialize native backend: ${message}` }],
-          isError: true,
-          details: mkDetails({ isError: true }),
-        };
+      // Build args for code-search CLI
+      const args: string[] = [
+        "search",
+        "--json",
+        "--path", targetDir,
+        "--top-k", String(topK),
+        "--threshold", String(threshold),
+      ];
+      if (params.language) {
+        args.push("--language", params.language);
       }
-
-      if (signal?.aborted) {
-        return { content: [{ type: "text", text: "Cancelled" }], details: mkDetails() };
+      if (params.kind) {
+        args.push("--kind", params.kind);
       }
+      // Queries go last as positional args
+      args.push("--", ...queries);
 
-      // Incremental index update
-      let indexStats: IndexStats | undefined;
-      try {
-        indexStats = await indexDirectory(targetDir, repoRoot, b, signal, (msg) => {
-          onUpdate?.({ content: [{ type: "text", text: msg }], details: mkDetails() });
-        });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: "text", text: `Indexing failed: ${message}` }],
-          isError: true,
-          details: mkDetails({ isError: true }),
-        };
-      }
+      // Run code-search CLI
+      const { stdout, stderr } = runCodeSearch(args, ctx.cwd);
+      const searchTimeMs = Math.round(performance.now() - searchStart);
 
-      if (signal?.aborted) {
-        return { content: [{ type: "text", text: "Cancelled" }], details: mkDetails() };
-      }
-
-      // Search — single FFI call: batch embed queries + vector search + dedup
-      try {
-        const results = b.search(queries, topK, threshold, params.language, params.kind, pathPrefix);
-
-        const searchTimeMs = Math.round(performance.now() - searchStart);
-
-        if (results.length === 0) {
-          const stats = b.getStats();
+      if (!stdout.trim()) {
+        const errMsg = stderr.trim() || "No results";
+        if (stderr.trim()) {
           return {
-            content: [{
-              type: "text",
-              text: `No results for "${queryLabel}" (searched ${stats.symbolCount} symbols across ${stats.fileCount} files)`,
-            }],
-            details: mkDetails({ indexStats, searchTimeMs }),
+            content: [{ type: "text", text: `Search failed: ${errMsg}` }],
+            isError: true,
+            details: mkDetails({ isError: true, searchTimeMs }),
           };
         }
-
-        // Format results
-        const lines: string[] = [];
-        const indexInfo = indexStats && indexStats.filesIndexed > 0
-          ? `${indexStats.indexTimeMs}ms index, `
-          : "";
-        const queryStr = queries.length === 1
-          ? `"${queries[0]}"`
-          : queries.map((q) => `"${q}"`).join(", ");
-        lines.push(
-          `Results for ${queryStr} (${indexInfo}${searchTimeMs - (indexStats?.indexTimeMs ?? 0)}ms search):\n`,
-        );
-        lines.push(`${"Score".padEnd(7)} ${"File".padEnd(50)} Symbol`);
-
-        for (const r of results) {
-          const lineRange = r.end_line ? `${r.line}-${r.end_line}` : String(r.line);
-          const absPath = join(repoRoot, r.file_path);
-          const displayPath = relative(ctx.cwd, absPath);
-          const fileStr = `${displayPath}:${lineRange}`;
-          const sigStr = r.signature ?? r.name;
-          lines.push(`${r.score.toFixed(2).padEnd(7)} ${fileStr.padEnd(50)} ${sigStr}`);
-        }
-
-        const output = lines.join("\n");
-        const truncation = truncateHead(output, {
-          maxLines: DEFAULT_MAX_LINES,
-          maxBytes: DEFAULT_MAX_BYTES,
-        });
-
-        let resultText = truncation.content;
-        if (truncation.truncated) resultText += `\n\n[Output truncated]`;
-
         return {
-          content: [{ type: "text", text: resultText }],
-          details: mkDetails({ resultCount: results.length, indexStats, searchTimeMs }),
-        };
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: "text", text: `Search failed: ${message}` }],
-          isError: true,
-          details: mkDetails({ isError: true }),
+          content: [{ type: "text", text: `No results for "${queryLabel}"` }],
+          details: mkDetails({ searchTimeMs }),
         };
       }
+
+      // Parse JSON results
+      let results: SearchResult[];
+      try {
+        results = JSON.parse(stdout);
+      } catch {
+        return {
+          content: [{ type: "text", text: `Failed to parse search results: ${stdout.slice(0, 200)}` }],
+          isError: true,
+          details: mkDetails({ isError: true, searchTimeMs }),
+        };
+      }
+
+      if (results.length === 0) {
+        return {
+          content: [{ type: "text", text: `No results for "${queryLabel}"` }],
+          details: mkDetails({ searchTimeMs }),
+        };
+      }
+
+      // Format results
+      const lines: string[] = [];
+      const queryStr = queries.length === 1
+        ? `"${queries[0]}"`
+        : queries.map((q) => `"${q}"`).join(", ");
+      lines.push(`Results for ${queryStr} (${searchTimeMs}ms):\n`);
+      lines.push(`${"Score".padEnd(7)} ${"File".padEnd(50)} Symbol`);
+
+      const repoRoot = findRepoRoot(targetDir);
+      for (const r of results) {
+        const lineRange = r.end_line ? `${r.line}-${r.end_line}` : String(r.line);
+        const absPath = resolve(repoRoot, r.file_path);
+        const displayPath = relative(ctx.cwd, absPath);
+        const fileStr = `${displayPath}:${lineRange}`;
+        const sigStr = r.signature ?? r.name;
+        lines.push(`${r.score.toFixed(2).padEnd(7)} ${fileStr.padEnd(50)} ${sigStr}`);
+      }
+
+      const output = lines.join("\n");
+      const truncation = truncateHead(output, {
+        maxLines: DEFAULT_MAX_LINES,
+        maxBytes: DEFAULT_MAX_BYTES,
+      });
+
+      let resultText = truncation.content;
+      if (truncation.truncated) resultText += `\n\n[Output truncated]`;
+
+      return {
+        content: [{ type: "text", text: resultText }],
+        details: mkDetails({ resultCount: results.length, searchTimeMs }),
+      };
     },
 
     renderCall(args, theme) {
@@ -236,7 +227,7 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
 
       if (isPartial) {
         const content = result.content[0];
-        const msg = content?.type === "text" ? content.text : "Indexing...";
+        const msg = content?.type === "text" ? content.text : "Searching...";
         return new Text(theme.fg("warning", msg), 0, 0);
       }
 
@@ -254,14 +245,6 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
 
       let text = theme.fg("success", `${details.resultCount} results`);
       text += theme.fg("dim", ` ${details.searchTimeMs}ms`);
-
-      if (details.indexStats && details.indexStats.filesIndexed > 0) {
-        const s = details.indexStats;
-        const reuseInfo = s.symbolsReused > 0
-          ? `, ${s.symbolsReused} reused, ${s.symbolsEmbedded} embedded`
-          : "";
-        text += theme.fg("dim", ` (indexed ${s.filesIndexed} files, ${s.symbolsIndexed} symbols${reuseInfo})`);
-      }
 
       if (expanded) {
         const content = result.content[0];
@@ -288,7 +271,6 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
     handler: async (args, ctx) => {
       const rawPath = args?.trim() || ".";
       const scanDir = resolve(ctx.cwd, rawPath);
-      const repoRoot = findRepoRoot(scanDir);
 
       if (!existsSync(scanDir)) {
         ctx.ui.notify(`Directory not found: ${rawPath}`, "error");
@@ -297,32 +279,16 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
 
       ctx.ui.notify(`Reindexing ${rawPath === "." ? "current directory" : rawPath}...`, "info");
 
-      let b: NativeBackend;
-      try {
-        b = ensureBackend();
-        ensureDb(repoRoot);
-      } catch (err: unknown) {
-        ctx.ui.notify(`Failed to init: ${err instanceof Error ? err.message : String(err)}`, "error");
-        return;
-      }
-
-      // Delete symbols/files in scope
-      const scopePrefix = scanDir === repoRoot ? null : relative(repoRoot, scanDir);
-      const allFiles = b.getAllFiles();
-      const toDelete = allFiles
-        .filter((f) => scopePrefix === null || f.path.startsWith(scopePrefix + "/"))
-        .map((f) => f.path);
-      b.deleteFiles(toDelete);
-
-      // Rebuild
-      const stats = await indexDirectory(scanDir, repoRoot, b, undefined, (msg) => {
-        ctx.ui.notify(msg, "info");
-      });
-
-      ctx.ui.notify(
-        `Reindex complete: ${stats.symbolsIndexed} symbols from ${stats.filesIndexed} files (${stats.indexTimeMs}ms)`,
-        "success",
+      const { stdout, stderr } = runCodeSearch(
+        ["index", "--path", scanDir, "--force"],
+        ctx.cwd,
       );
+
+      if (stderr.trim()) {
+        ctx.ui.notify(stderr.trim(), "success");
+      } else {
+        ctx.ui.notify("Reindex complete", "success");
+      }
     },
   });
 
@@ -332,15 +298,5 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
     return {
       systemPrompt: event.systemPrompt + `\n\nYou have access to \`semantic_search\` for natural-language code search. Use it when searching by concept ("authentication handling", "rate limiting logic") rather than exact names. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. For exact identifiers use \`find_identifiers\`, for text patterns use \`string_search\`, for code structure use \`code_nav\`.`,
     };
-  });
-
-  // ── Cleanup ───────────────────────────────────────────────────────────
-
-  pi.on("session_shutdown", async () => {
-    if (backend) {
-      try { backend.dispose(); } catch { /* ignore */ }
-      backend = null;
-    }
-    openedDbs.clear();
   });
 }
