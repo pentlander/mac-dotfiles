@@ -31,12 +31,17 @@ interface SearchResult {
   score: number;
 }
 
-function findRepoRoot(dir: string): string {
+function findWorkspaceRoot(dir: string): string {
+  const roots: string[] = [];
   try {
-    return execSync("git rev-parse --show-toplevel", { cwd: dir, encoding: "utf-8" }).trim();
-  } catch {
-    return dir;
-  }
+    roots.push(execSync("jj --ignore-working-copy root", { cwd: dir, encoding: "utf-8" }).trim());
+  } catch { /* not a jj workspace */ }
+  try {
+    roots.push(execSync("git rev-parse --show-toplevel", { cwd: dir, encoding: "utf-8" }).trim());
+  } catch { /* not a Git worktree */ }
+
+  // Prefer the closest root. Keeping jj first breaks ties for colocated repos.
+  return roots.sort((a, b) => b.split("/").length - a.split("/").length)[0] ?? dir;
 }
 
 function runCodeSearch(args: string[], cwd: string): { stdout: string; stderr: string } {
@@ -91,7 +96,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "semantic_search",
     label: "Semantic Search",
-    description: `Search code semantically using natural language. Finds functions, types, and symbols by meaning rather than exact name matching. Uses CodeRankEmbed embeddings + sqlite-vec for vector KNN search.
+    description: `Search code semantically using natural language. Finds functions, types, and symbols by meaning rather than exact name matching. Uses CodeRankEmbed embeddings with SQLite-backed vector search.
 
 Use this when you need to find code by concept ("where do we handle authentication", "rate limiting logic", "database connection setup") rather than by exact identifier name.
 
@@ -99,7 +104,7 @@ For exact identifier search, use \`find_identifiers\` instead.
 For regex text search, use \`string_search\` instead.
 For code structure exploration, use \`code_nav\` instead.
 
-First query on a new directory triggers indexing (~1-15s depending on repo size). Subsequent queries use incremental updates (<1s).`,
+A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. First query for a new repository triggers indexing (~1-15s depending on repo size); subsequent queries use incremental updates (<1s).`,
     parameters: SearchParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -187,10 +192,10 @@ First query on a new directory triggers indexing (~1-15s depending on repo size)
       lines.push(`Results for ${queryStr} (${searchTimeMs}ms):\n`);
       lines.push(`${"Score".padEnd(7)} ${"File".padEnd(50)} Symbol`);
 
-      const repoRoot = findRepoRoot(targetDir);
+      const workspaceRoot = findWorkspaceRoot(targetDir);
       for (const r of results) {
         const lineRange = r.end_line ? `${r.line}-${r.end_line}` : String(r.line);
-        const absPath = resolve(repoRoot, r.file_path);
+        const absPath = resolve(workspaceRoot, r.file_path);
         const displayPath = relative(ctx.cwd, absPath);
         const fileStr = `${displayPath}:${lineRange}`;
         const sigStr = r.signature ?? r.name;

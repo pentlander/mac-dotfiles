@@ -17,6 +17,10 @@ if status is-interactive
     set -gx TERM xterm-256color
     set -g fish_key_bindings fish_vi_key_bindings
 
+    function pi
+        /opt/homebrew/bin/node (readlink -f /opt/homebrew/bin/pi) $argv
+    end
+
     bind --mode insert \cn 'accept-autosuggestion'
 
     alias vim='nvim'
@@ -53,7 +57,7 @@ if status is-interactive
     abbr -a jds 'jj describe'
     abbr -a je 'jj edit'
     abbr -a jl 'jj log'
-    abbr -a jlg 'jj log --stat --limit 10'
+    abbr -a jlg 'jj log --stat --limit 20'
     abbr -a jlt 'jj log -r "trunk()..@"'
     abbr -a js 'jj squash'
     abbr -a jsi 'jj split'
