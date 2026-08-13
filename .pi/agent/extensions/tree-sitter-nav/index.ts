@@ -50,9 +50,9 @@ export default function (pi: ExtensionAPI) {
   const CodeNavParams = Type.Object({
     path: Type.String({ description: "File or directory path to analyze" }),
     action: Type.Optional(
-      StringEnum(["symbols", "outline"] as const, {
+      StringEnum(["symbols", "outline", "inspect", "scope"] as const, {
         description:
-          'Output format: "outline" (default) for a hierarchical tree view — best for understanding file/project structure. "symbols" for a flat list — best when filtering by kind or scanning for specific definitions.',
+          'Action: "outline" (default) for structure, "symbols" for a flat definition list, "inspect" for control flow and operations inside one symbol, or "scope" for the enclosing symbol breadcrumb at a line.',
       }),
     ),
     kind: Type.Optional(
@@ -70,6 +70,38 @@ export default function (pi: ExtensionAPI) {
       Type.Boolean({
         description: "Include function/method signatures with parameter types (default: false)",
       }),
+    ),
+    line: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        description: "1-based source line. Required for scope; use instead of symbol for inspect.",
+      }),
+    ),
+    column: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        description: "Optional 1-based source column for an exact scope lookup.",
+      }),
+    ),
+    symbol: Type.Optional(
+      Type.String({
+        description: 'Exact or qualified symbol to inspect, e.g. "Type::method". Use instead of line.',
+      }),
+    ),
+    depth: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        maximum: 10,
+        description: "Maximum matched-node depth for inspect (default: 3).",
+      }),
+    ),
+    include: Type.Optional(
+      Type.Array(
+        StringEnum(["control_flow", "calls", "locals", "nested_symbols"] as const),
+        {
+          description: "Inspect categories to include (default: all).",
+        },
+      ),
     ),
   });
 
@@ -92,9 +124,10 @@ export default function (pi: ExtensionAPI) {
 For a single file: returns all symbols with line numbers and optional signatures.
 For a directory: returns top-level symbols across all supported files (max ${MAX_DIR_FILES} files, or ${MAX_DIR_FILES_FILTERED} when filtering by kind or namePattern).
 
-Use "outline" action (default) for a hierarchical tree view — best for exploring structure, understanding a file or project layout, and navigating to specific code sections.
-Use "symbols" action for a flat list — best when filtering by kind (e.g. kind="method") or when you need a compact scannable list of definitions.
-Use "namePattern" to filter symbols by regex (e.g. namePattern="Handler$" or namePattern="(?i)usage"). Applies to both actions.
+Use "outline" action (default) for a hierarchical tree view and "symbols" for a flat definition list.
+Use "inspect" with exactly one of "line" or "symbol" to look inside a function or other symbol. It shows nested control flow, calls, local bindings, and nested symbols; narrow it with "depth" and "include".
+Use "scope" with "line" and optional "column" to return the enclosing class/module/function breadcrumb.
+Use "namePattern" to filter outline/symbol results by regex.
 Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}.
 
 Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, PHP, C#, Scala, Lua, Bash, Zig, Elixir, Dart, OCaml, YAML, TOML, HCL, Terraform.`,
@@ -123,6 +156,11 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       if (params.kind) args.push("--kind", params.kind);
       if (params.namePattern) args.push("--name-pattern", params.namePattern);
       if (params.signatures) args.push("--signatures");
+      if (params.line !== undefined) args.push("--line", String(params.line));
+      if (params.column !== undefined) args.push("--column", String(params.column));
+      if (params.symbol) args.push("--symbol", params.symbol);
+      if (params.depth !== undefined) args.push("--depth", String(params.depth));
+      if (params.include?.length) args.push("--include", params.include.join(","));
 
       const { stdout, stderr } = runCodeSearch(args, ctx.cwd);
       const parseTimeMs = Math.round(performance.now() - start);
@@ -180,7 +218,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
 
     renderCall(args, theme) {
       let text = theme.fg("toolTitle", theme.bold("code_nav "));
-      const action = args.action ?? "symbols";
+      const action = args.action ?? "outline";
       text += theme.fg("accent", action);
       text += " " + theme.fg("muted", args.path);
       if (args.kind) {
@@ -189,9 +227,12 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       if (args.namePattern) {
         text += theme.fg("dim", ` --name=${args.namePattern}`);
       }
-      if (args.signatures) {
-        text += theme.fg("dim", " --signatures");
-      }
+      if (args.signatures) text += theme.fg("dim", " --signatures");
+      if (args.line !== undefined) text += theme.fg("dim", ` --line=${args.line}`);
+      if (args.column !== undefined) text += theme.fg("dim", `:${args.column}`);
+      if (args.symbol) text += theme.fg("dim", ` --symbol=${args.symbol}`);
+      if (args.depth !== undefined) text += theme.fg("dim", ` --depth=${args.depth}`);
+      if (args.include?.length) text += theme.fg("dim", ` --include=${args.include.join(",")}`);
       return new Text(text, 0, 0);
     },
 
@@ -215,11 +256,16 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       }
 
       let text = "";
+      const noun = details.action === "inspect"
+        ? "navigation items"
+        : details.action === "scope"
+          ? "scope levels"
+          : "symbols";
       if (details.isDirectory) {
-        text += theme.fg("success", `${details.symbolCount} symbols`);
+        text += theme.fg("success", `${details.symbolCount} ${noun}`);
         if (details.fileCount) text += theme.fg("dim", ` across ${details.fileCount} files`);
       } else {
-        text += theme.fg("success", `${details.symbolCount} symbols`);
+        text += theme.fg("success", `${details.symbolCount} ${noun}`);
         if (details.language) {
           text += theme.fg("dim", ` (${details.language})`);
         }
@@ -558,7 +604,7 @@ Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BY
   // ── System prompt & grep/rg blocking (unchanged) ───────────────────────
 
   pi.on("before_agent_start", async (event) => {
-    const instruction = `\n\n**IMPORTANT: ALWAYS use \`code_nav\` as the FIRST tool for exploring code structure** (finding symbols, types, interfaces, functions, classes, enums, methods, etc.). For single files, \`code_nav\` shows all nested symbols. For directories, it shows top-level symbols — if you need inner/nested symbols, call \`code_nav\` on the specific file. Use \`find_identifiers\` to find all occurrences of a name across files (like find-references but not scope-aware — skips strings and comments, exact identifier match only). \`grep\` and \`rg\` are NOT available in bash — use the \`string_search\` tool for text/pattern searches (config values, error strings, TODOs, etc.). Use \`code_nav\` for structure, \`find_identifiers\` for usage search, \`string_search\` for text pattern searches, and \`read\` for file contents.\n\nWhen you need to filter command output, \`rg\` is allowed after a pipe (e.g. \`cmd | rg pattern\`). \`grep\` is not available.`;
+    const instruction = `\n\n**IMPORTANT: ALWAYS use \`code_nav\` as the FIRST tool for exploring code structure** (finding symbols, types, interfaces, functions, classes, enums, methods, etc.). For single files, \`code_nav\` shows all nested symbols. For directories, it shows top-level symbols — if you need inner/nested symbols, call \`code_nav\` on the specific file. Use \`code_nav\` action \`inspect\` to look inside a function, and action \`scope\` to identify the enclosing symbols at a line. Use \`find_identifiers\` to find all occurrences of a name across files (like find-references but not scope-aware — skips strings and comments, exact identifier match only). \`grep\` and \`rg\` are NOT available in bash — use the \`string_search\` tool for text/pattern searches (config values, error strings, TODOs, etc.). Use \`code_nav\` for structure, \`find_identifiers\` for usage search, \`string_search\` for text pattern searches, and \`read\` for file contents.\n\nWhen you need to filter command output, \`rg\` is allowed after a pipe (e.g. \`cmd | rg pattern\`). \`grep\` is not available.`;
     return {
       systemPrompt: event.systemPrompt + instruction,
     };
