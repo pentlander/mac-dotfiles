@@ -303,14 +303,19 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
     name: Type.String({ description: "Identifier name to search for (exact match)" }),
     path: Type.String({ description: "File or directory to search in" }),
     context: Type.Optional(
-      Type.Number({ description: "Number of lines of context to show before and after each match (default: 0)" })
+      Type.Integer({ description: "Number of lines of context to show before and after each match (default: 0)" })
+    ),
+    role: Type.Optional(
+      StringEnum(["declaration", "read", "write", "call", "import"] as const, {
+        description: "Filter by syntactic role. Omit to return every role.",
+      }),
     ),
   });
 
   pi.registerTool({
     name: "find_identifiers",
     label: "Find Identifiers",
-    description: `Find all occurrences of an identifier name in code files using tree-sitter AST parsing. Unlike grep, this only matches actual identifier nodes — it skips strings, comments, and partial matches within other names. Searches a single file or recursively through a directory (max ${MAX_DIR_FILES} files). Not scope-aware: returns all identifiers with the given name regardless of scope.`,
+    description: `Find all occurrences of an identifier name in code files using tree-sitter AST parsing. Unlike grep, this only matches actual identifier nodes — it skips strings, comments, and partial matches within other names. Each match is classified as a declaration, read, write, call, or import and includes its enclosing function or method. Use role to filter syntactically. Searches a single file or recursively through a directory (max ${MAX_DIR_FILES} files). This is syntax-aware but does not resolve whether same-named identifiers refer to the same declaration.`,
     parameters: FindIdentifiersParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -332,6 +337,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       if (params.context && params.context > 0) {
         args.push("--context", String(params.context));
       }
+      if (params.role) args.push("--role", params.role);
 
       const { stdout, stderr } = runCodeSearch(args, ctx.cwd);
       const elapsed = Math.round(performance.now() - start);
@@ -369,6 +375,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       });
 
       let resultText = truncation.content;
+      if (stderr.trim()) resultText += `\n\n${stderr.trim()}`;
       if (truncation.truncated) {
         resultText += `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines]`;
       }
@@ -392,6 +399,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       let text = theme.fg("toolTitle", theme.bold("find_identifiers "));
       text += theme.fg("accent", `"${args.name}"`);
       text += " " + theme.fg("muted", args.path);
+      if (args.role) text += theme.fg("dim", ` --role=${args.role}`);
       return new Text(text, 0, 0);
     },
 
@@ -604,7 +612,7 @@ Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BY
   // ── System prompt & grep/rg blocking (unchanged) ───────────────────────
 
   pi.on("before_agent_start", async (event) => {
-    const instruction = `\n\n**IMPORTANT: ALWAYS use \`code_nav\` as the FIRST tool for exploring code structure** (finding symbols, types, interfaces, functions, classes, enums, methods, etc.). For single files, \`code_nav\` shows all nested symbols. For directories, it shows top-level symbols — if you need inner/nested symbols, call \`code_nav\` on the specific file. Use \`code_nav\` action \`inspect\` to look inside a function, and action \`scope\` to identify the enclosing symbols at a line. Use \`find_identifiers\` to find all occurrences of a name across files (like find-references but not scope-aware — skips strings and comments, exact identifier match only). \`grep\` and \`rg\` are NOT available in bash — use the \`string_search\` tool for text/pattern searches (config values, error strings, TODOs, etc.). Use \`code_nav\` for structure, \`find_identifiers\` for usage search, \`string_search\` for text pattern searches, and \`read\` for file contents.\n\nWhen you need to filter command output, \`rg\` is allowed after a pipe (e.g. \`cmd | rg pattern\`). \`grep\` is not available.`;
+    const instruction = `\n\n**IMPORTANT: ALWAYS use \`code_nav\` as the FIRST tool for exploring code structure** (finding symbols, types, interfaces, functions, classes, enums, methods, etc.). For single files, \`code_nav\` shows all nested symbols. For directories, it shows top-level symbols — if you need inner/nested symbols, call \`code_nav\` on the specific file. Use \`code_nav\` action \`inspect\` to look inside a function, and action \`scope\` to identify the enclosing symbols at a line. Use \`find_identifiers\` to find occurrences of a name across files, classified as declarations, reads, writes, calls, or imports with enclosing symbols (syntax-aware but not semantic resolution). \`grep\` and \`rg\` are NOT available in bash — use the \`string_search\` tool for text/pattern searches (config values, error strings, TODOs, etc.). Use \`code_nav\` for structure, \`find_identifiers\` for usage search, \`string_search\` for text pattern searches, and \`read\` for file contents.\n\nWhen you need to filter command output, \`rg\` is allowed after a pipe (e.g. \`cmd | rg pattern\`). \`grep\` is not available.`;
     return {
       systemPrompt: event.systemPrompt + instruction,
     };

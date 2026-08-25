@@ -6,5 +6,8 @@
   "theme": "dark",
   "extensions": [
     "-extensions/jetbrains-bridge/index.ts"
+  ],
+  "packages": [
+    "npm:pi-mcp-adapter"
   ]
 }
