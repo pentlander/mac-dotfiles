@@ -6,19 +6,26 @@
  * and vector search — this extension is a thin wrapper for pi tool registration.
  */
 
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   truncateHead,
-} from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
-import { Text } from "@mariozechner/pi-tui";
-import { resolve, relative } from "node:path";
-import { existsSync } from "node:fs";
-import { execFileSync, execSync } from "node:child_process";
+  truncateTail,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { Text } from "@earendil-works/pi-tui";
+import { resolve, relative, join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { execSync, spawn } from "node:child_process";
 
 const CODE_SEARCH_BIN = "code-search";
+const CODE_SEARCH_TIMEOUT_MS = 120_000;
+const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const LOG_DIR = join(homedir(), ".cache", "semantic-search");
+const LOG_PATH = join(LOG_DIR, "search.log");
 
 interface SearchResult {
   file_path: string;
@@ -44,22 +51,137 @@ function findWorkspaceRoot(dir: string): string {
   return roots.sort((a, b) => b.split("/").length - a.split("/").length)[0] ?? dir;
 }
 
-function runCodeSearch(args: string[], cwd: string): { stdout: string; stderr: string } {
+interface CodeSearchRun {
+  stdout: string;
+  stderr: string;
+  ok: boolean;
+  diagnostic?: string;
+  durationMs: number;
+}
+
+function appendSearchLog(message: string): void {
   try {
-    const stdout = execFileSync(CODE_SEARCH_BIN, args, {
+    mkdirSync(LOG_DIR, { recursive: true });
+    if (existsSync(LOG_PATH) && statSync(LOG_PATH).size >= MAX_LOG_BYTES) {
+      try {
+        renameSync(LOG_PATH, `${LOG_PATH}.1`);
+      } catch { /* another search may have rotated it */ }
+    }
+    appendFileSync(LOG_PATH, message, "utf-8");
+  } catch { /* logging must never break search */ }
+}
+
+function runCodeSearch(
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  onProgress?: (message: string) => void,
+): Promise<CodeSearchRun> {
+  const startedAt = Date.now();
+  const invocation = `${CODE_SEARCH_BIN} ${args.map((arg) => JSON.stringify(arg)).join(" ")}`;
+  appendSearchLog(`\n[${new Date().toISOString()}] START cwd=${cwd}\n${invocation}\n`);
+
+  return new Promise((resolvePromise) => {
+    const child = spawn(CODE_SEARCH_BIN, args, {
       cwd,
-      encoding: "utf-8",
-      maxBuffer: 10 * 1024 * 1024,
-      timeout: 120_000,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    return { stdout, stderr: "" };
-  } catch (err: any) {
-    // execFileSync throws on non-zero exit — capture output
-    return {
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? err.message ?? String(err),
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let cancelled = false;
+    let overflowed = false;
+    let spawnError: Error | undefined;
+    let finished = false;
+
+    const stopChild = () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 2_000).unref();
+      }
     };
+
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, CODE_SEARCH_TIMEOUT_MS);
+    timeout.unref();
+
+    const abort = () => {
+      cancelled = true;
+      stopChild();
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+
+    const appendCapture = (current: string, chunk: Buffer): string => {
+      if (Buffer.byteLength(current) + chunk.byteLength > MAX_CAPTURE_BYTES) {
+        overflowed = true;
+        stopChild();
+        return current;
+      }
+      return current + chunk.toString("utf-8");
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout = appendCapture(stdout, chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = appendCapture(stderr, chunk);
+      const latest = chunk
+        .toString("utf-8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .at(-1);
+      if (latest) onProgress?.(latest);
+    });
+    child.on("error", (error) => {
+      spawnError = error;
+    });
+    child.on("close", (code, childSignal) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      const durationMs = Date.now() - startedAt;
+      const diagnostic = timedOut
+        ? `Command timed out after ${Math.round(CODE_SEARCH_TIMEOUT_MS / 1000)}s (signal ${childSignal ?? "unknown"}). Completed indexing batches were saved; retry the search to resume.`
+        : cancelled
+          ? `Command cancelled after ${durationMs}ms${childSignal ? ` (signal ${childSignal})` : ""}. Completed indexing batches were saved.`
+          : overflowed
+            ? `Command output exceeded ${Math.round(MAX_CAPTURE_BYTES / (1024 * 1024))} MiB and was terminated.`
+            : spawnError
+              ? `Failed to start ${CODE_SEARCH_BIN}: ${spawnError.message}`
+              : code !== 0
+                ? `Command exited with status ${code ?? "unknown"}${childSignal ? ` (signal ${childSignal})` : ""}.`
+                : undefined;
+      const ok = code === 0 && !diagnostic;
+      appendSearchLog(
+        `[${new Date().toISOString()}] END duration=${durationMs}ms status=${code ?? "null"} signal=${childSignal ?? "none"}\n` +
+        (stderr.trim() ? `STDERR\n${stderr.trim()}\n` : "") +
+        (!ok && stdout.trim() ? `STDOUT\n${stdout.slice(0, 2000).trim()}\n` : "") +
+        (diagnostic ? `DIAGNOSTIC\n${diagnostic}\n` : ""),
+      );
+      resolvePromise({ stdout, stderr, ok, diagnostic, durationMs });
+    });
+  });
+}
+
+function formatRunFailure(run: CodeSearchRun): string {
+  const truncation = truncateTail(run.stderr.trim(), {
+    maxLines: DEFAULT_MAX_LINES,
+    maxBytes: DEFAULT_MAX_BYTES,
+  });
+  const parts: string[] = [];
+  if (truncation.content) {
+    if (truncation.truncated) parts.push("[Earlier progress omitted; see log for full output]");
+    parts.push(truncation.content);
   }
+  if (run.diagnostic) parts.push(run.diagnostic);
+  return parts.join("\n") || "Unknown code-search failure";
 }
 
 export default function (pi: ExtensionAPI) {
@@ -91,6 +213,7 @@ export default function (pi: ExtensionAPI) {
     resultCount: number;
     searchTimeMs: number;
     isError?: boolean;
+    logPath?: string;
   }
 
   pi.registerTool({
@@ -104,7 +227,7 @@ For exact identifier search, use \`find_identifiers\` instead.
 For regex text search, use \`string_search\` instead.
 For code structure exploration, use \`code_nav\` instead.
 
-A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. First query for a new repository triggers indexing (~1-15s depending on repo size); subsequent queries use incremental updates (<1s).`,
+A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. The first query for a repository triggers resumable batched indexing; large repositories may require retrying after the tool timeout. Subsequent queries use incremental updates. Diagnostic logs are written to ~/.cache/semantic-search/search.log.`,
     parameters: SearchParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -146,19 +269,29 @@ A single global database stores all repositories, while each search remains scop
       // Queries go last as positional args
       args.push("--", ...queries);
 
-      // Run code-search CLI
-      const { stdout, stderr } = runCodeSearch(args, ctx.cwd);
+      // Run code-search CLI and expose indexing checkpoints as tool updates.
+      const run = await runCodeSearch(args, ctx.cwd, signal, (message) => {
+        onUpdate?.({
+          content: [{ type: "text", text: message }],
+          details: mkDetails({ searchTimeMs: Math.round(performance.now() - searchStart) }),
+        });
+      });
+      const { stdout } = run;
       const searchTimeMs = Math.round(performance.now() - searchStart);
 
+      if (!run.ok) {
+        const errMsg = formatRunFailure(run);
+        return {
+          content: [{
+            type: "text",
+            text: `Search failed: ${errMsg}\nLog: ${LOG_PATH}`,
+          }],
+          isError: true,
+          details: mkDetails({ isError: true, searchTimeMs, logPath: LOG_PATH }),
+        };
+      }
+
       if (!stdout.trim()) {
-        const errMsg = stderr.trim() || "No results";
-        if (stderr.trim()) {
-          return {
-            content: [{ type: "text", text: `Search failed: ${errMsg}` }],
-            isError: true,
-            details: mkDetails({ isError: true, searchTimeMs }),
-          };
-        }
         return {
           content: [{ type: "text", text: `No results for "${queryLabel}"` }],
           details: mkDetails({ searchTimeMs }),
@@ -169,11 +302,18 @@ A single global database stores all repositories, while each search remains scop
       let results: SearchResult[];
       try {
         results = JSON.parse(stdout);
-      } catch {
+      } catch (error) {
+        const diagnostic = error instanceof Error ? error.message : String(error);
+        appendSearchLog(
+          `[${new Date().toISOString()}] JSON PARSE FAILURE: ${diagnostic}\n${stdout.slice(0, 2000)}\n`,
+        );
         return {
-          content: [{ type: "text", text: `Failed to parse search results: ${stdout.slice(0, 200)}` }],
+          content: [{
+            type: "text",
+            text: `Failed to parse search results: ${diagnostic}\nLog: ${LOG_PATH}`,
+          }],
           isError: true,
-          details: mkDetails({ isError: true, searchTimeMs }),
+          details: mkDetails({ isError: true, searchTimeMs, logPath: LOG_PATH }),
         };
       }
 
@@ -227,7 +367,7 @@ A single global database stores all repositories, while each search remains scop
       return new Text(text, 0, 0);
     },
 
-    renderResult(result, { expanded, isPartial }, theme) {
+    renderResult(result, { expanded, isPartial }, theme, context) {
       const details = result.details as SearchDetails | undefined;
 
       if (isPartial) {
@@ -236,7 +376,7 @@ A single global database stores all repositories, while each search remains scop
         return new Text(theme.fg("warning", msg), 0, 0);
       }
 
-      if (result.isError || details?.isError) {
+      if (context.isError || details?.isError) {
         const errText = result.content[0];
         return new Text(
           theme.fg("error", errText?.type === "text" ? errText.text : "Error"),
@@ -284,15 +424,16 @@ A single global database stores all repositories, while each search remains scop
 
       ctx.ui.notify(`Reindexing ${rawPath === "." ? "current directory" : rawPath}...`, "info");
 
-      const { stdout, stderr } = runCodeSearch(
+      const run = await runCodeSearch(
         ["index", "--path", scanDir, "--force"],
         ctx.cwd,
       );
 
-      if (stderr.trim()) {
-        ctx.ui.notify(stderr.trim(), "success");
+      if (!run.ok) {
+        ctx.ui.notify(`Reindex failed: ${formatRunFailure(run)}\nLog: ${LOG_PATH}`, "error");
       } else {
-        ctx.ui.notify("Reindex complete", "success");
+        const lastProgressLine = run.stderr.trim().split(/\r?\n/).filter(Boolean).at(-1);
+        ctx.ui.notify(lastProgressLine || "Reindex complete", "info");
       }
     },
   });
