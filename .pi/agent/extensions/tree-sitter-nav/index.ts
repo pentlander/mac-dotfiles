@@ -58,7 +58,7 @@ export default function (pi: ExtensionAPI) {
     kind: Type.Optional(
       Type.String({
         description:
-          'Filter by symbol kind: "function", "method", "class", "interface", "type", "enum", "struct", "trait", "impl", "module", "variable", "constant", "property", "resource", "data", "block"',
+          'Filter by symbol kind: "function", "method", "class", "interface", "type", "enum", "struct", "trait", "impl", "module", "section", "variable", "constant", "property", "resource", "data", "block"',
       }),
     ),
     namePattern: Type.Optional(
@@ -130,7 +130,7 @@ Use "scope" with "line" and optional "column" to return the enclosing class/modu
 Use "namePattern" to filter outline/symbol results by regex.
 Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}.
 
-Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, PHP, C#, Scala, Lua, Bash, Zig, Elixir, Dart, OCaml, YAML, TOML, HCL, Terraform.`,
+Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, PHP, C#, Scala, Lua, Bash, Zig, Elixir, Dart, OCaml, Markdown/MDX, YAML, TOML, HCL, Terraform.`,
     parameters: CodeNavParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
