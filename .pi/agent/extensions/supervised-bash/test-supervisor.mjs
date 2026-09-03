@@ -99,9 +99,15 @@ test("lifeline closure terminates the complete worker process group", async () =
 });
 
 test("explicit stop escalates when the command ignores SIGTERM", async () => {
-  const run = launch("trap '' TERM; while :; do sleep 1; done");
+  const run = launch("trap '' TERM; echo ready; while :; do sleep 1; done");
   await waitUntil(() => run.events.some((event) => event.type === "started"));
+  await waitUntil(() =>
+    run.events.some(
+      (event) => event.type === "output" && Buffer.from(event.data, "base64").toString().includes("ready"),
+    ),
+  );
   const pid = run.events.find((event) => event.type === "started").pid;
+  const stoppedAt = Date.now();
 
   run.control.write(`${JSON.stringify({ type: "stop", reason: "test_stop" })}\n`);
   await run.exited;
@@ -109,6 +115,8 @@ test("explicit stop escalates when the command ignores SIGTERM", async () => {
 
   const state = JSON.parse(readFileSync(join(run.directory, "state.json"), "utf8"));
   assert.equal(state.reason, "test_stop");
+  assert.equal(state.signal, "SIGKILL");
+  assert.ok(Date.now() - stoppedAt >= 150, "SIGKILL should follow the TERM grace period");
 });
 
 test("cleans descendants that try to outlive a completed shell", async () => {

@@ -9,6 +9,7 @@ A macOS-focused Pi extension that replaces the built-in `bash` tool with a super
 - Foreground commands still running after 30 seconds are promoted automatically.
 - `Ctrl+Shift+B` promotes the newest foreground command immediately.
 - `/jobs`, `bg_status`, `bg_logs`, and `bg_stop` inspect and control jobs.
+- `bg_watch` makes one event-driven wait for process exit while streaming live progress to the TUI, avoiding model polling loops.
 - Every command runs in its own process group under a supervisor with a lifeline to Pi.
 - Session shutdown and `/reload` terminate all active process groups with `SIGTERM`, then `SIGKILL`.
 - If Pi exits unexpectedly, closing the lifeline tells each supervisor to clean up its process group.
@@ -23,7 +24,13 @@ Set these before starting Pi:
 - `PI_BASH_LOG_SEGMENT_BYTES`: bytes per rolling log segment; default `5242880`. Two segments are retained.
 - `PI_BASH_STOP_GRACE_MS`: delay between `SIGTERM` and `SIGKILL`; default `5000`.
 
-Per call, `promoteAfter: 0` disables automatic promotion.
+Per call, `promoteAfter: 0` disables automatic promotion. `notify` controls agent signaling:
+
+- `ui` (default): show only a TUI completion notification. Failures are also queued for the next agent turn.
+- `next-turn`: queue success or failure details and trailing output for the next user-driven turn.
+- `wake`: queue completion as a follow-up and trigger an agent turn.
+
+Call `bg_watch` once, after other useful work is exhausted, to wait for completion. Omit `timeout` for an indefinite wait; live output is shown through tool updates without returning control to the model. Pass a prior cursor only when resuming after an explicitly bounded watch. Watch cancellation and timeout never stop the underlying job. Legacy `until` and `settleMs` arguments are ignored for compatibility.
 
 Logs and job records are stored under `~/.cache/pi-supervised-bash/<session-id>/` with mode `0600` files. The extension retains 100 completed jobs in memory, removes their files as older entries roll out, and expires completed cache entries after seven days.
 

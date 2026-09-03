@@ -7,10 +7,11 @@ import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 
 const EXTENSION_ID = "supervised-bash";
 const CACHE_DIR = join(homedir(), ".cache", "pi-supervised-bash");
@@ -21,6 +22,9 @@ const STOP_GRACE_MS = positiveNumber(process.env.PI_BASH_STOP_GRACE_MS, 5_000);
 const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 const MAX_COMPLETED_JOBS = 100;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const JOURNAL_MAX_BYTES = 256 * 1024;
+const WATCH_MAX_TIMEOUT_SECONDS = 3600;
+const WATCH_DEFAULT_MAX_BYTES = 16 * 1024;
 
 const BashParams = Type.Object({
   command: Type.String({ description: "Bash command to execute" }),
@@ -34,6 +38,11 @@ const BashParams = Type.Object({
     }),
   ),
   name: Type.Optional(Type.String({ description: "Short name for the job" })),
+  notify: Type.Optional(
+    StringEnum(["ui", "next-turn", "wake"] as const, {
+      description: "Completion behavior: UI only (default), inform the next agent turn, or wake the agent",
+    }),
+  ),
 });
 
 const JobIdParams = Type.Object({
@@ -50,7 +59,27 @@ const JobStopParams = Type.Object({
   reason: Type.Optional(Type.String({ description: "Why the job is being stopped" })),
 });
 
+const JobWatchParams = Type.Object({
+  id: Type.String({ description: "Job id" }),
+  cursor: Type.Optional(Type.Integer({ minimum: 0, description: "Output cursor returned by an earlier watch" })),
+  timeout: Type.Optional(
+    Type.Number({
+      minimum: 0,
+      maximum: WATCH_MAX_TIMEOUT_SECONDS,
+      description: "Maximum seconds to wait; omit to wait until the job exits",
+    }),
+  ),
+  maxBytes: Type.Optional(
+    Type.Integer({
+      minimum: 256,
+      maximum: DEFAULT_MAX_BYTES,
+      description: `Maximum final output bytes; default ${WATCH_DEFAULT_MAX_BYTES}`,
+    }),
+  ),
+});
+
 type PromotionReason = "requested" | "threshold" | "shortcut";
+type NotificationMode = "ui" | "next-turn" | "wake";
 type JobPhase = "starting" | "foreground" | "background" | "stopping" | "exited";
 
 interface ExitEvent {
@@ -70,7 +99,9 @@ interface JobDetails {
   phase?: JobPhase;
   promoted?: boolean;
   promotionReason?: PromotionReason;
+  notify?: NotificationMode;
   logPath?: string;
+  outputCursor?: number;
   truncation?: {
     truncated: boolean;
     totalLines: number;
@@ -80,9 +111,23 @@ interface JobDetails {
   };
 }
 
+interface JournalSlice {
+  text: string;
+  cursor: number;
+  missedOutput: boolean;
+  hasMore: boolean;
+  bytes: number;
+}
+
+interface WatchOutcome extends JournalSlice {
+  timedOut: boolean;
+  exit?: ExitEvent;
+}
+
 class TailBuffer {
   private readonly decoder = new StringDecoder("utf8");
   private text = "";
+  private journal = Buffer.alloc(0);
   private ended = false;
   totalBytes = 0;
   totalLines = 0;
@@ -90,6 +135,10 @@ class TailBuffer {
 
   append(data: Buffer): void {
     this.totalBytes += data.length;
+    this.journal = Buffer.concat([this.journal, data]);
+    if (this.journal.length > JOURNAL_MAX_BYTES) {
+      this.journal = this.journal.subarray(this.journal.length - JOURNAL_MAX_BYTES);
+    }
     const decoded = this.decoder.write(data);
     this.totalLines += countNewlines(decoded);
     this.text += decoded;
@@ -107,6 +156,21 @@ class TailBuffer {
 
   snapshot(): string {
     return this.text;
+  }
+
+  readSince(requestedCursor: number, maxBytes: number): JournalSlice {
+    const availableStart = this.totalBytes - this.journal.length;
+    const boundedCursor = Math.min(Math.max(0, requestedCursor), this.totalBytes);
+    const start = Math.max(boundedCursor, availableStart);
+    const available = this.journal.subarray(start - availableStart);
+    const selected = available.subarray(0, maxBytes);
+    return {
+      text: selected.toString("utf8").replace(/^\uFFFD/, ""),
+      cursor: start + selected.length,
+      missedOutput: boundedCursor < availableStart,
+      hasMore: selected.length < available.length,
+      bytes: selected.length,
+    };
   }
 
   details() {
@@ -147,6 +211,7 @@ interface Job {
   phase: JobPhase;
   promoted: boolean;
   promotionReason?: PromotionReason;
+  notify: NotificationMode;
   pid?: number;
   supervisorPid?: number;
   logPath: string;
@@ -164,6 +229,9 @@ interface Job {
   resolvePromotion: (reason: PromotionReason) => void;
   emitUpdate?: () => void;
   settled: boolean;
+  exitEvent?: ExitEvent;
+  changeVersion: number;
+  changeWaiters: Set<() => void>;
 }
 
 function positiveNumber(value: string | undefined, fallback: number): number {
@@ -207,6 +275,12 @@ function validateSeconds(value: number | undefined, label: string, allowZero = f
 function tailLines(text: string, count: number): string {
   const lines = text.split("\n");
   return lines.slice(-count).join("\n");
+}
+
+function tailBytes(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= maxBytes) return text;
+  return bytes.subarray(bytes.length - maxBytes).toString("utf8").replace(/^\uFFFD/, "");
 }
 
 function formatDuration(milliseconds: number): string {
@@ -275,6 +349,8 @@ class JobManager {
   private context?: ExtensionContext;
   private shuttingDown = false;
 
+  constructor(private readonly pi: ExtensionAPI) {}
+
   setContext(ctx: ExtensionContext): void {
     this.context = ctx;
     this.refreshStatus();
@@ -301,6 +377,7 @@ class JobManager {
     timeout?: number;
     background: boolean;
     name?: string;
+    notify: NotificationMode;
     env: NodeJS.ProcessEnv;
     signal?: AbortSignal;
   }): Promise<Job> {
@@ -356,6 +433,7 @@ class JobManager {
       startedAt: Date.now(),
       phase: "starting",
       promoted: false,
+      notify: params.notify,
       logPath,
       oldLogPath,
       host,
@@ -370,6 +448,8 @@ class JobManager {
       promotion: promotion.promise,
       resolvePromotion: promotion.resolve,
       settled: false,
+      changeVersion: 0,
+      changeWaiters: new Set(),
     };
     this.jobs.set(id, job);
     this.refreshStatus();
@@ -472,6 +552,86 @@ class JobManager {
     return text ? tailLines(text, lines) : "(no output yet)";
   }
 
+  async watch(
+    job: Job,
+    options: {
+      cursor: number;
+      timeoutMs?: number;
+      maxBytes: number;
+      onProgress?: () => void;
+    },
+    signal?: AbortSignal,
+  ): Promise<WatchOutcome> {
+    const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+    let version = job.changeVersion;
+    let timedOut = false;
+
+    while (!job.settled) {
+      const remaining = deadline === undefined ? undefined : deadline - Date.now();
+      if (remaining !== undefined && remaining <= 0) {
+        timedOut = true;
+        break;
+      }
+      const outcome = await this.waitForChange(job, version, remaining, signal);
+      if (outcome === "timeout") {
+        timedOut = true;
+        break;
+      }
+      version = job.changeVersion;
+      options.onProgress?.();
+    }
+
+    return {
+      ...job.output.readSince(options.cursor, options.maxBytes),
+      timedOut,
+      exit: job.exitEvent,
+    };
+  }
+
+  private waitForChange(
+    job: Job,
+    version: number,
+    timeoutMs: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<"change" | "timeout"> {
+    if (job.changeVersion !== version) return Promise.resolve("change");
+    if (signal?.aborted) return Promise.reject(new Error("Background watch cancelled; the job is still running"));
+
+    return new Promise((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        job.changeWaiters.delete(changed);
+        signal?.removeEventListener("abort", aborted);
+      };
+      const changed = () => {
+        cleanup();
+        resolve("change");
+      };
+      const aborted = () => {
+        cleanup();
+        reject(new Error("Background watch cancelled; the job is still running"));
+      };
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          cleanup();
+          resolve("timeout");
+        }, Math.max(0, timeoutMs));
+      }
+      job.changeWaiters.add(changed);
+      if (signal?.aborted) aborted();
+      else signal?.addEventListener("abort", aborted, { once: true });
+      if (job.changeVersion !== version) changed();
+    });
+  }
+
+  private signalChange(job: Job): void {
+    job.changeVersion += 1;
+    const waiters = [...job.changeWaiters];
+    job.changeWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
   private handleEvent(job: Job, line: string): void {
     if (!line) return;
     let event: Record<string, unknown>;
@@ -493,6 +653,7 @@ class JobManager {
 
     if (event.type === "output") {
       job.output.append(Buffer.from(event.data as string, "base64"));
+      this.signalChange(job);
       job.emitUpdate?.();
       return;
     }
@@ -509,8 +670,10 @@ class JobManager {
     if (job.settled) return;
     job.settled = true;
     job.phase = "exited";
+    job.exitEvent = event;
     job.output.finish();
     (job as Job & { finishedAt?: string }).finishedAt = event.finishedAt;
+    this.signalChange(job);
     job.resolveStarted();
     job.resolveDone(event);
     job.control.end();
@@ -523,8 +686,36 @@ class JobManager {
         `${job.name} (${job.id}) ${success ? "completed" : `stopped: ${event.reason}`}. Log: ${job.logPath}`,
         unexpected ? "warning" : "info",
       );
+      const signalMode = job.notify === "ui" && unexpected ? "next-turn" : job.notify;
+      if (signalMode !== "ui") this.signalAgent(job, event, signalMode);
     }
     this.pruneCompleted();
+  }
+
+  private signalAgent(job: Job, event: ExitEvent, mode: Exclude<NotificationMode, "ui">): void {
+    const output = tailBytes(tailLines(job.output.snapshot().trimEnd(), 40), 8 * 1024);
+    const status = event.reason === "completed" && event.exitCode === 0 ? "completed" : event.reason;
+    const content = [
+      `Background job ${job.name} (${job.id}) ${status}.`,
+      `Exit code: ${event.exitCode ?? "none"}; signal: ${event.signal ?? "none"}.`,
+      `Log: ${job.logPath}`,
+      ...(output ? [`Trailing output:\n${output}`] : []),
+    ].join("\n");
+    try {
+      this.pi.sendMessage(
+        {
+          customType: "supervised-bash-completion",
+          content,
+          display: false,
+          details: { jobId: job.id, name: job.name, status, exitCode: event.exitCode, signal: event.signal },
+        },
+        mode === "wake"
+          ? { deliverAs: "followUp", triggerTurn: true }
+          : { deliverAs: "nextTurn" },
+      );
+    } catch (error) {
+      process.emitWarning(`Could not signal completion for ${job.id}: ${String(error)}`);
+    }
   }
 
   private failHost(job: Job, error: Error): void {
@@ -593,7 +784,9 @@ function jobDetails(job: Job): JobDetails {
     phase: job.phase,
     promoted: job.promoted,
     promotionReason: job.promotionReason,
+    notify: job.notify,
     logPath: job.logPath,
+    outputCursor: job.output.totalBytes,
     truncation: truncation.truncated ? truncation : undefined,
   };
 }
@@ -614,7 +807,7 @@ function parseJobsCommand(args: string): { action: string; id?: string; lines?: 
 }
 
 export default function supervisedBashExtension(pi: ExtensionAPI) {
-  const manager = new JobManager();
+  const manager = new JobManager(pi);
 
   pi.on("session_start", (_event, ctx) => {
     sweepExpiredCache();
@@ -639,12 +832,13 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "bash",
     label: "bash (supervised)",
-    description: `Execute a shell command under supervision. Commands return normally when short, can start with background=true, and are automatically promoted after ${DEFAULT_PROMOTION_SECONDS} seconds unless promoteAfter=0. Background jobs remain owned by this Pi session and are stopped on reload or shutdown. Output is limited to the last ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; rolling logs are kept on disk.`,
+    description: `Execute a shell command under supervision. Commands return normally when short, can start with background=true, and are automatically promoted after ${DEFAULT_PROMOTION_SECONDS} seconds unless promoteAfter=0. Background jobs remain owned by this Pi session and are stopped on reload or shutdown. Use notify to request agent completion signaling. Output is limited to the last ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; rolling logs are kept on disk.`,
     promptSnippet: "Execute shell commands with automatic promotion to supervised background jobs",
     promptGuidelines: [
       "Use bash with background=true for dev servers, watchers, and commands already known to be long-running.",
       "Do not use nohup, disown, setsid, or self-daemonization with supervised bash because background jobs must remain owned by Pi.",
-      "Use bg_status, bg_logs, and bg_stop to inspect or stop supervised bash jobs.",
+      "Call bg_watch once, with no timeout, only when a background result is required and no other useful work remains; do not loop on bg_watch for progress.",
+      "Use bg_status, bg_logs, and bg_stop for one-off inspection or to stop supervised bash jobs.",
     ],
     parameters: BashParams,
 
@@ -660,6 +854,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
         timeout: params.timeout,
         background: params.background === true,
         name: params.name,
+        notify: params.notify ?? "ui",
         env: makeEnvironment(ctx),
         signal,
       });
@@ -742,6 +937,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
         args.background ? "background" : undefined,
         args.promoteAfter !== undefined ? `promote ${args.promoteAfter}s` : undefined,
         args.timeout !== undefined ? `timeout ${args.timeout}s` : undefined,
+        args.notify && args.notify !== "ui" ? `notify ${args.notify}` : undefined,
       ].filter(Boolean);
       const suffix = flags.length ? theme.fg("muted", ` (${flags.join(", ")})`) : "";
       return new Text(theme.fg("toolTitle", theme.bold(`$ ${args.command || "…"}`)) + suffix, 0, 0);
@@ -766,6 +962,86 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     parameters: JobIdParams,
     async execute(_id, params) {
       return { content: [{ type: "text", text: manager.formatJobs(params.id) }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "bg_watch",
+    label: "Wait for background job",
+    description:
+      "Wait for a supervised job to exit without polling. Omit timeout for one indefinite wait. Live output is streamed to the TUI but returned to the model only once, on exit or explicit timeout. Cancelling the wait never stops the job.",
+    promptSnippet: "Wait once for final background job completion without polling",
+    promptGuidelines: [
+      "Call bg_watch at most once, only after other useful work is exhausted and the job result is required.",
+      "Omit bg_watch timeout to wait until process exit; never loop on bg_watch to monitor incremental output.",
+      "Use bg_logs only for a one-off intermediate diagnostic, not a monitoring loop.",
+    ],
+    parameters: JobWatchParams,
+    prepareArguments(args) {
+      if (!args || typeof args !== "object") return args as Static<typeof JobWatchParams>;
+      const { until: _legacyUntil, settleMs: _legacySettleMs, ...current } = args as Record<string, unknown>;
+      return current as Static<typeof JobWatchParams>;
+    },
+    async execute(_id, params, signal, onUpdate) {
+      const job = manager.find(params.id);
+      if (!job) throw new Error(`No unique job matches ${params.id}`);
+      let updateTimer: NodeJS.Timeout | undefined;
+      const emitProgress = () => {
+        if (!onUpdate || updateTimer) return;
+        updateTimer = setTimeout(() => {
+          updateTimer = undefined;
+          const progress = tailBytes(tailLines(job.output.snapshot().trimEnd(), 20), 8 * 1024);
+          onUpdate({
+            content: [{ type: "text", text: progress || `${job.name} is still running…` }],
+            details: { jobId: job.id, phase: job.phase, cursor: job.output.totalBytes },
+          });
+        }, 250);
+      };
+      onUpdate?.({
+        content: [{ type: "text", text: `${job.name} is still running…` }],
+        details: { jobId: job.id, phase: job.phase, cursor: job.output.totalBytes },
+      });
+
+      try {
+        const outcome = await manager.watch(
+          job,
+          {
+            cursor: params.cursor ?? 0,
+            timeoutMs: params.timeout === undefined ? undefined : params.timeout * 1000,
+            maxBytes: params.maxBytes ?? WATCH_DEFAULT_MAX_BYTES,
+            onProgress: emitProgress,
+          },
+          signal,
+        );
+        const state = outcome.exit
+          ? `exited: ${outcome.exit.reason}${outcome.exit.exitCode === null ? "" : ` (code ${outcome.exit.exitCode})`}`
+          : "still running; watch timed out";
+        const notices = [
+          outcome.missedOutput ? "Earlier output fell outside the in-memory watch window." : undefined,
+          outcome.hasMore ? "More output is available in the rolling log." : undefined,
+        ].filter(Boolean);
+        const text = [
+          `${job.name} (${job.id}) ${state}. Cursor: ${outcome.cursor}.`,
+          ...notices,
+          ...(outcome.text ? ["Output since cursor:", outcome.text.trimEnd()] : ["No output since cursor."]),
+        ].join("\n");
+        return {
+          content: [{ type: "text", text }],
+          details: {
+            jobId: job.id,
+            name: job.name,
+            phase: job.phase,
+            cursor: outcome.cursor,
+            bytes: outcome.bytes,
+            missedOutput: outcome.missedOutput,
+            hasMore: outcome.hasMore,
+            timedOut: outcome.timedOut,
+            exit: outcome.exit,
+          },
+        };
+      } finally {
+        if (updateTimer) clearTimeout(updateTimer);
+      }
     },
   });
 
