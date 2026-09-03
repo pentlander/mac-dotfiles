@@ -1,0 +1,12 @@
+{
+  "name": "pi-extension-supervised-bash",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test-supervisor.mjs"
+  }
+}
