@@ -1,5 +1,5 @@
-import { Container, Markdown, Text } from "@mariozechner/pi-tui";
-import { getMarkdownTheme } from "@mariozechner/pi-coding-agent";
+import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { getMarkdownTheme, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { MonitorState, RunInfo } from "./types.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -16,7 +16,7 @@ function elapsed(since: number): string {
 	return `${min}m ${rem.toString().padStart(2, "0")}s`;
 }
 
-function runIcon(run: RunInfo, themeFg: (c: string, t: string) => string): string {
+function runIcon(run: RunInfo, themeFg: (c: ThemeColor, t: string) => string): string {
 	if (run.status !== "completed") return themeFg("warning", spinner());
 	switch (run.conclusion) {
 		case "success": return themeFg("success", "✓");
@@ -61,7 +61,7 @@ function ago(ts: number | undefined): string {
 
 function headerLine(
 	state: MonitorState,
-	theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+	theme: Theme,
 ): string {
 	const phaseIcons: Record<string, string> = {
 		pr_ci: "👁",
@@ -76,10 +76,10 @@ function headerLine(
 
 	if (state.phase === "pr_ci") {
 		const prLabel = state.prNumber ? `PR #${state.prNumber}` : "Unknown PR";
-		return `${icon} ${theme.bold(prLabel)} — CI (${age}) ${poll}`;
+		return `${icon} ${theme.bold(prLabel)} — Buildkite (${age}) ${poll}`;
 	} else if (state.phase === "post_merge_ci") {
 		const sha = state.mergeSha?.slice(0, 7) ?? "???";
-		return `${icon} Post-merge — ${sha} (${age}) ${poll}`;
+		return `${icon} Post-merge Buildkite — ${sha} (${age}) ${poll}`;
 	} else if (state.phase === "observability") {
 		const sha = state.mergeSha?.slice(0, 7) ?? "???";
 		return `${icon} O11y check — ${sha} (${age}) ${poll}`;
@@ -89,7 +89,7 @@ function headerLine(
 
 function countsSummary(
 	runs: RunInfo[],
-	theme: { fg: (color: string, text: string) => string },
+	theme: Theme,
 ): string {
 	const passed = runs.filter((r) => r.conclusion === "success").length;
 	const failed = runs.filter((r) => r.conclusion === "failure" || r.conclusion === "timed_out").length;
@@ -107,7 +107,7 @@ function countsSummary(
 
 export function renderMonitorWidgetMinimized(
 	state: MonitorState,
-	theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+	theme: Theme,
 ): string[] {
 	const header = headerLine(state, theme);
 	let line = header;
@@ -139,7 +139,7 @@ export function renderMonitorWidgetMinimized(
 
 export function renderMonitorWidgetExpanded(
 	state: MonitorState,
-	theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+	theme: Theme,
 ): string[] {
 	const lines: string[] = [];
 	lines.push(headerLine(state, theme));
@@ -184,7 +184,7 @@ export function renderMonitorWidgetExpanded(
 
 export function renderStatusLine(
 	state: MonitorState,
-	theme: { fg: (color: string, text: string) => string },
+	theme: Theme,
 ): string {
 	if (state.phase === "idle") return "";
 

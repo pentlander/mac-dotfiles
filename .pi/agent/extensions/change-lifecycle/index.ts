@@ -1,8 +1,18 @@
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { BUILDKITE_AUTH_COMMAND } from "./buildkite.js";
 import { ChangeMonitor } from "./monitor.js";
 import { discoverO11yCapabilities } from "./observability.js";
 import { renderChangeLifecycleMessage } from "./renderer.js";
 import type { MonitorConfig, MonitorState, O11yCapability } from "./types.js";
+
+const BuildkiteWatchParams = Type.Object({
+	action: Type.Optional(Type.Union(
+		[Type.Literal("start"), Type.Literal("status"), Type.Literal("stop")],
+		{ description: "Start monitoring (default), inspect status, or stop monitoring" },
+	)),
+	prNumber: Type.Optional(Type.Integer({ minimum: 1, description: "GitHub PR number; omit to use the current branch" })),
+});
 
 export default function (pi: ExtensionAPI) {
 	let monitor: ChangeMonitor | null = null;
@@ -12,7 +22,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerFlag("watch-poll-interval", {
 		type: "string",
 		default: "30",
-		description: "CI poll interval in seconds",
+		description: "Buildkite poll interval in seconds",
 	});
 	pi.registerFlag("watch-soak-time", {
 		type: "string",
@@ -35,10 +45,69 @@ export default function (pi: ExtensionAPI) {
 		description: "Model for o11y health checks",
 	});
 
+	// ---- Agent tool ----
+
+	pi.registerTool({
+		name: "buildkite_watch",
+		label: "Buildkite PR monitor",
+		description:
+			"Start, inspect, or stop the persistent Buildkite lifecycle monitor for a GitHub PR. The monitor polls Buildkite internally; do not poll this tool for progress.",
+		promptSnippet: "Start Buildkite monitoring for a pull request",
+		promptGuidelines: [
+			"Use buildkite_watch when the user asks to watch or monitor a PR or its Buildkite builds.",
+			"After starting it, do not poll status; the extension reports CI failure or completion itself.",
+			`If Buildkite authentication is missing, instruct the user to run: ${BUILDKITE_AUTH_COMMAND}`,
+		],
+		parameters: BuildkiteWatchParams,
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const action = params.action ?? "start";
+			if (action === "stop") {
+				monitor?.stop();
+				monitor = null;
+				return { content: [{ type: "text", text: "Buildkite monitoring stopped." }], details: { phase: "idle" } };
+			}
+
+			if (action === "status") {
+				if (!monitor || monitor.getState().phase === "idle") {
+					return { content: [{ type: "text", text: "Buildkite monitoring is idle." }], details: { phase: "idle" } };
+				}
+				const state = monitor.getState();
+				const passed = state.runs.filter((run) => run.conclusion === "success").length;
+				return {
+					content: [{ type: "text", text: `Watching PR #${state.prNumber ?? "?"}: ${passed}/${state.runs.length} Buildkite builds passed (${state.phase}).` }],
+					details: { phase: state.phase, prNumber: state.prNumber, passed, total: state.runs.length },
+				};
+			}
+
+			if (monitor && monitor.getState().phase !== "idle") {
+				const state = monitor.getState();
+				if (params.prNumber === undefined || params.prNumber === state.prNumber) {
+					return {
+						content: [{ type: "text", text: `Already watching Buildkite for PR #${state.prNumber ?? "?"}.` }],
+						details: { phase: state.phase, prNumber: state.prNumber, alreadyRunning: true },
+					};
+				}
+				throw new Error(`Already watching PR #${state.prNumber}; stop it before watching PR #${params.prNumber}.`);
+			}
+
+			monitor = new ChangeMonitor(pi, ctx, getConfig(), o11yCapabilities);
+			const result = await monitor.startPRMonitor(params.prNumber);
+			if (!result.started) {
+				monitor = null;
+				throw new Error(result.error ?? "Failed to start Buildkite monitoring");
+			}
+			const state = monitor.getState();
+			return {
+				content: [{ type: "text", text: `Started Buildkite monitoring for PR #${state.prNumber}. The extension will report completion or failure; do not poll it.` }],
+				details: { phase: state.phase, prNumber: state.prNumber, headSha: state.headSha },
+			};
+		},
+	});
+
 	// ---- Commands ----
 
 	pi.registerCommand("watch", {
-		description: "Monitor CI for current PR. Usage: /watch [pr-number]",
+		description: "Monitor Buildkite for current PR. Usage: /watch [pr-number]",
 		handler: async (args, ctx) => {
 			if (monitor && monitor.getState().phase !== "idle") {
 				const ok = await ctx.ui.confirm(
@@ -56,7 +125,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("watch-merge", {
-		description: "Start post-merge monitoring directly. Usage: /watch-merge [sha]",
+		description: "Start post-merge Buildkite monitoring directly. Usage: /watch-merge [sha]",
 		handler: async (args, ctx) => {
 			if (!monitor) {
 				monitor = new ChangeMonitor(pi, ctx, getConfig(), o11yCapabilities);
@@ -76,7 +145,7 @@ export default function (pi: ExtensionAPI) {
 			const passed = s.runs.filter((r) => r.conclusion === "success").length;
 			ctx.ui.notify(
 				`Phase: ${s.phase} | PR: #${s.prNumber ?? "N/A"} | ` +
-				`Runs: ${passed}/${s.runs.length} passed | ` +
+				`Buildkite: ${passed}/${s.runs.length} passed | ` +
 				`Retries: ${s.retryCount}/${s.maxRetries}`,
 				"info",
 			);
@@ -153,9 +222,9 @@ export default function (pi: ExtensionAPI) {
 
 	function getConfig(): MonitorConfig {
 		return {
-			pollIntervalMs: parseInt(pi.getFlag("--watch-poll-interval") ?? "30", 10) * 1000,
-			soakTimeMs: parseInt(pi.getFlag("--watch-soak-time") ?? "300", 10) * 1000,
-			maxRetries: parseInt(pi.getFlag("--watch-max-retries") ?? "2", 10),
+			pollIntervalMs: parseInt(String(pi.getFlag("--watch-poll-interval") ?? "30"), 10) * 1000,
+			soakTimeMs: parseInt(String(pi.getFlag("--watch-soak-time") ?? "300"), 10) * 1000,
+			maxRetries: parseInt(String(pi.getFlag("--watch-max-retries") ?? "2"), 10),
 			analyzerModel: (pi.getFlag("--watch-analyzer-model") as string) ?? "claude-haiku-4-5",
 			o11yModel: (pi.getFlag("--watch-o11y-model") as string) ?? "claude-sonnet-4-6",
 		};

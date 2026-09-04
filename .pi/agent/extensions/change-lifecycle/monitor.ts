@@ -1,18 +1,22 @@
 import type { Octokit } from "@octokit/rest";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	createOctokit,
 	detectRepo,
 	getCurrentBranch,
 	getPR,
 	getPRFiles,
-	getWorkflowRuns,
-	getFailureContext,
-	getRecentMainRuns,
-	rerunFailedJobs,
 	allRunsComplete,
 	anyRunsFailed,
 } from "./github.js";
+import {
+	assertBuildkiteAvailable,
+	getBuildkiteBuilds,
+	getBuildkiteFailureContext,
+	getRecentBuildkiteBuilds,
+	retryBuildkiteBuild,
+} from "./buildkite.js";
+import { inferServicesFromFiles, scanMonitoringConfig, buildMonitoringBrief } from "./context.js";
 import { assessFlakiness } from "./flaky.js";
 import { analyzeFailure, checkO11yHealth, type SubagentProgress } from "./analyzer.js";
 import { renderMonitorWidgetMinimized, renderMonitorWidgetExpanded, renderStatusLine } from "./renderer.js";
@@ -52,6 +56,7 @@ function makeExec(pi: ExtensionAPI): ExecFn {
 export class ChangeMonitor {
 	private state: MonitorState;
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
+	private pollInFlight = false;
 	private soakTimer: ReturnType<typeof setTimeout> | null = null;
 	private abortController = new AbortController();
 	private octokit: Octokit;
@@ -82,11 +87,12 @@ export class ChangeMonitor {
 
 	// ---- Lifecycle ----
 
-	async startPRMonitor(prNumber?: number): Promise<void> {
+	async startPRMonitor(prNumber?: number): Promise<{ started: boolean; error?: string }> {
 		const exec = makeExec(this.pi);
 
 		try {
 			const { owner, repo } = await detectRepo(exec);
+			await assertBuildkiteAvailable(exec);
 			this.state.owner = owner;
 			this.state.repo = repo;
 
@@ -102,17 +108,21 @@ export class ChangeMonitor {
 			this.state.prUrl = pr.url;
 			this.state.prTitle = pr.title;
 			this.state.prBody = pr.body;
+			this.state.baseBranch = pr.baseBranch;
 			this.state.headSha = pr.headSha;
 			this.state.phase = "pr_ci";
 			this.state.startedAt = Date.now();
 
-			this.ctx.ui.notify(`👁 Watching PR #${pr.number}: ${pr.title}`, "info");
+			this.ctx.ui.notify(`👁 Watching Buildkite for PR #${pr.number}: ${pr.title}`, "info");
 			this.startPolling();
 			this.updateUI();
 			this.persistState();
-		this.state.lastPollAt = Date.now();
+			this.state.lastPollAt = Date.now();
+			return { started: true };
 		} catch (err: any) {
-			this.ctx.ui.notify(`Failed to start PR monitor: ${err.message}`, "error");
+			const message = err instanceof Error ? err.message : String(err);
+			this.ctx.ui.notify(`Failed to start PR monitor: ${message}`, "error");
+			return { started: false, error: message };
 		}
 	}
 
@@ -120,6 +130,7 @@ export class ChangeMonitor {
 		const exec = makeExec(this.pi);
 
 		try {
+			await assertBuildkiteAvailable(exec);
 			if (!this.state.owner) {
 				const { owner, repo } = await detectRepo(exec);
 				this.state.owner = owner;
@@ -160,7 +171,7 @@ export class ChangeMonitor {
 			this.persistState();
 
 			this.ctx.ui.notify(
-				`🚀 Monitoring post-merge CI for ${this.state.mergeSha?.slice(0, 7)}`,
+				`🚀 Monitoring post-merge Buildkite for ${this.state.mergeSha?.slice(0, 7)}`,
 				"info",
 			);
 		this.state.lastPollAt = Date.now();
@@ -206,7 +217,8 @@ export class ChangeMonitor {
 	}
 
 	private async poll(): Promise<void> {
-		if (this.abortController.signal.aborted) return;
+		if (this.abortController.signal.aborted || this.pollInFlight) return;
+		this.pollInFlight = true;
 
 		const { owner, repo, prNumber, headSha, mergeSha } = this.state;
 
@@ -245,8 +257,8 @@ export class ChangeMonitor {
 							`🔄 PR #${prNumber} updated: ${oldSha} → ${newSha} — resetting CI status`,
 							"info",
 						);
-						// Keep old run names but reset to pending so the widget
-						// shows expected workflows while GitHub creates new runs
+						// Keep old build names but reset to pending so the widget
+						// shows expected pipelines while Buildkite creates new builds
 						this.state.runs = this.state.runs.map((r) => ({
 							...r,
 							status: "pending" as const,
@@ -262,11 +274,10 @@ export class ChangeMonitor {
 					}
 				}
 
-				// Check CI runs for current head SHA
+				// Buildkite is the source of truth for CI on the current head SHA.
 				if (this.state.headSha) {
-					const runs = await getWorkflowRuns(this.octokit, owner, repo, this.state.headSha, "pull_request");
-					// Only replace if GitHub has created runs for this SHA;
-					// otherwise keep placeholder pending runs from the SHA reset
+					const runs = await getBuildkiteBuilds(makeExec(this.pi), this.state.headSha);
+					// Keep placeholders while Buildkite creates builds for a newly pushed SHA.
 					if (runs.length > 0) {
 						this.state.runs = runs;
 						this.updateUI();
@@ -278,7 +289,7 @@ export class ChangeMonitor {
 				}
 			} else if (this.state.phase === "post_merge_ci") {
 				if (mergeSha) {
-					const runs = await getWorkflowRuns(this.octokit, owner, repo, mergeSha, "push");
+					const runs = await getBuildkiteBuilds(makeExec(this.pi), mergeSha);
 					this.state.runs = runs;
 					this.updateUI();
 
@@ -291,6 +302,8 @@ export class ChangeMonitor {
 		} catch (err: any) {
 			// Transient error — log but don't stop polling
 			console.error("[change-lifecycle] poll error:", err.message);
+		} finally {
+			this.pollInFlight = false;
 		}
 	}
 
@@ -311,11 +324,11 @@ export class ChangeMonitor {
 			// Only notify once per SHA — we keep polling for merge
 			if (this.state.ciPassedSha === this.state.headSha) return;
 			this.state.ciPassedSha = this.state.headSha;
-			this.ctx.ui.notify(`✅ PR #${this.state.prNumber} — all CI checks passed`, "info");
+			this.ctx.ui.notify(`✅ PR #${this.state.prNumber} — all Buildkite builds passed`, "info");
 			this.pi.sendMessage(
 				{
 					customType: "change-lifecycle",
-					content: `✅ PR #${this.state.prNumber} CI passed — all ${this.state.runs.length} checks green.`,
+					content: `✅ PR #${this.state.prNumber} Buildkite passed — all ${this.state.runs.length} builds green.`,
 					display: true,
 					details: { allPassed: true, phase: "pr_ci" },
 				},
@@ -324,7 +337,7 @@ export class ChangeMonitor {
 			// Stay in pr_ci — continue polling for merge
 		} else if (this.state.phase === "post_merge_ci") {
 			this.ctx.ui.notify(
-				`✅ Post-merge CI passed — starting o11y soak (${this.state.soakTimeMs / 60_000}m)`,
+				`✅ Post-merge Buildkite passed — starting o11y soak (${this.state.soakTimeMs / 60_000}m)`,
 				"info",
 			);
 			await this.startO11ySoak();
@@ -359,20 +372,18 @@ export class ChangeMonitor {
 	private async onCIFailure(failedRuns: RunInfo[]): Promise<void> {
 		this.stopPolling();
 
-		const { owner, repo } = this.state;
-		const ref = this.state.phase === "pr_ci" ? this.state.headSha! : this.state.mergeSha!;
+		const exec = makeExec(this.pi);
 
-		// Quick flaky check using annotations (cheap API call)
-		const { annotations: quickAnnotations } = await getFailureContext(
-			this.octokit, owner, repo, ref, failedRuns,
-		);
+		// Buildkite does not expose GitHub annotations; use pipeline history first.
+		const { annotations: quickAnnotations } = await getBuildkiteFailureContext(exec, failedRuns);
 
-		// Check flakiness — get recent main runs for the failed workflows
 		let recentMainRuns: RunInfo[] = [];
 		try {
-			if (failedRuns.length > 0 && failedRuns[0].workflowId) {
-				recentMainRuns = await getRecentMainRuns(
-					this.octokit, owner, repo, failedRuns[0].workflowId,
+			if (failedRuns.length > 0) {
+				recentMainRuns = await getRecentBuildkiteBuilds(
+					exec,
+					failedRuns[0],
+					this.state.baseBranch ?? "main",
 				);
 			}
 		} catch { /* ignore — history is best-effort */ }
@@ -390,15 +401,15 @@ export class ChangeMonitor {
 
 			for (const run of failedRuns) {
 				try {
-					await rerunFailedJobs(this.octokit, owner, repo, run.id);
-				this.state.lastPollAt = Date.now();
-		} catch (err: any) {
-					console.error(`[change-lifecycle] rerun failed for ${run.id}:`, err.message);
+					await retryBuildkiteBuild(exec, run);
+					this.state.lastPollAt = Date.now();
+				} catch (err: any) {
+					console.error(`[change-lifecycle] Buildkite retry failed for ${run.id}:`, err.message);
 				}
 			}
 
 			this.persistState();
-			// Resume polling — the rerun will create new runs
+			// Resume polling — the rebuild will become the newest pipeline build
 			this.startPolling();
 			return;
 		}
@@ -410,18 +421,16 @@ export class ChangeMonitor {
 			"info",
 		);
 
-		// Tier 1: annotations + job/step structure (no logs yet)
+		// Tier 1: Buildkite job/step structure (no logs yet)
 		const t0 = Date.now();
 		this.ctx.ui.setStatus("change-lifecycle",
-			this.ctx.ui.theme.fg("warning", "🔍 fetching annotations + job structure..."));
-		let failureCtx = await getFailureContext(
-			this.octokit, owner, repo, ref, failedRuns,
-		);
+			this.ctx.ui.theme.fg("warning", "🔍 fetching Buildkite job structure..."));
+		let failureCtx = await getBuildkiteFailureContext(exec, failedRuns);
 
 		const annotCount = failureCtx.annotations.length;
 		const jobCount = failureCtx.failedRuns.reduce((sum, r) => sum + r.jobs.length, 0);
 		this.ctx.ui.notify(
-			`🔍 Found ${annotCount} annotations, ${jobCount} failed jobs — running triage...`,
+			`🔍 Found ${jobCount} failed Buildkite jobs${annotCount ? ` and ${annotCount} annotations` : ""} — running triage...`,
 			"info",
 		);
 
@@ -447,8 +456,9 @@ export class ChangeMonitor {
 			const logT0 = Date.now();
 			this.ctx.ui.setStatus("change-lifecycle",
 				this.ctx.ui.theme.fg("warning", "🔍 downloading failed job logs..."));
-			failureCtx = await getFailureContext(
-				this.octokit, owner, repo, ref, failedRuns,
+			failureCtx = await getBuildkiteFailureContext(
+				exec,
+				failedRuns,
 				{ includeLogs: true, maxLogBytes: 50_000 },
 			);
 			const logSize = failureCtx.failedLogs?.length ?? 0;
@@ -481,7 +491,7 @@ export class ChangeMonitor {
 		// Notify main agent
 		const phase = this.state.phase === "pr_ci" ? "PR" : "Post-merge";
 		const actionEmoji = analysis.suggestedAction === "fix" ? "🔧" : analysis.suggestedAction === "retry" ? "🔄" : "🔍";
-		const summary = `${actionEmoji} ${phase} CI failed: ${analysis.rootCause}`;
+		const summary = `${actionEmoji} ${phase} Buildkite failed: ${analysis.rootCause}`;
 
 		this.pi.sendMessage(
 			{
@@ -493,7 +503,7 @@ export class ChangeMonitor {
 					phase: this.state.phase,
 					analysis,
 					failedRuns: failedRuns.map((r) => ({ name: r.name, url: r.url, conclusion: r.conclusion })),
-					timing: { totalMs, haikusMs: analysis._meta.model === "claude-haiku-4-5" ? totalMs : haikusMs },
+					timing: { totalMs, haikuMs: triageMs },
 				},
 			},
 			{ triggerTurn: true },
@@ -721,6 +731,13 @@ export class ChangeMonitor {
 		this.o11yCapabilities = saved.o11yCapabilities ?? [];
 
 		if (saved.phase === "pr_ci" || saved.phase === "post_merge_ci") {
+			// Session entries from the previous implementation contain GitHub Actions runs.
+			// Do not display or use them while waiting for the first Buildkite poll.
+			const buildkiteRuns = saved.runs.filter((run) => run.provider === "buildkite");
+			if (buildkiteRuns.length !== saved.runs.length) {
+				this.state.runs = buildkiteRuns;
+				this.state.ciPassedSha = undefined;
+			}
 			this.startPolling();
 			this.updateUI();
 		} else if (saved.phase === "observability" && saved.soakStartedAt) {

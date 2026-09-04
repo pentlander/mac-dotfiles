@@ -223,12 +223,10 @@ function formatDuration(ms: number): string {
 
 // ---- CI Failure Analysis ----
 
-const CI_SYSTEM_PROMPT = `You are a CI failure analyst. You are given:
-- Annotations (from ::error::/::warning:: workflow commands) — the most structured signal
-- Failed job and step names — what specifically failed
-- Optionally, raw job logs — the full error output
-
-Note: $GITHUB_STEP_SUMMARY content is NOT available via the GitHub API.
+const CI_SYSTEM_PROMPT = `You are a Buildkite failure analyst. You are given:
+- Failed Buildkite build, job, and step names
+- Optionally, raw Buildkite job logs
+- Provider annotations when available
 
 Analyze the failures and produce ONLY a JSON response (no other text):
 
@@ -251,7 +249,7 @@ Analyze the failures and produce ONLY a JSON response (no other text):
 ## Real failure indicators:
 - Compilation/type errors, assertion failures with clear expected/actual
 - Missing imports, syntax errors, lint failures
-- Consistent across multiple check runs
+- Consistent across multiple builds
 
 If annotations alone are sufficient to determine the root cause, set confidence high.
 If only job/step names are available (no annotations, no logs), set confidence low and use "investigate".`;
@@ -262,11 +260,11 @@ function buildCITask(opts: {
 	prBody?: string;
 }): string {
 	const ctx = opts.failureContext;
-	let task = "Analyze the following CI failure:\n\n";
+	let task = "Analyze the following Buildkite failure:\n\n";
 
-	// Failed runs -> jobs -> steps
+	// Failed builds -> jobs -> steps
 	for (const run of ctx.failedRuns) {
-		task += `## Workflow: ${run.runName}\n`;
+		task += `## Build: ${run.runName}\n`;
 		task += `URL: ${run.runUrl}\n\n`;
 		for (const job of run.jobs) {
 			task += `### Job: ${job.name} (${job.conclusion})\n`;

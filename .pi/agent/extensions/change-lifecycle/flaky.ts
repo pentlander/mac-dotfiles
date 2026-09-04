@@ -55,7 +55,7 @@ export function detectFlakyFromHistory(
 		return { isFlaky: false, confidence: 0, reason: "main branch is green" };
 	}
 
-	// If ≥ 2 of last 10 main runs also failed, this workflow is flaky
+	// If ≥ 2 of the last 10 main builds also failed, this pipeline is flaky
 	const failRate = failedOnMain.length / recentMainRuns.length;
 	if (failedOnMain.length >= 2 || failRate >= 0.2) {
 		return {

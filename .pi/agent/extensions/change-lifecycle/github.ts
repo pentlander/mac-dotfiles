@@ -193,6 +193,7 @@ export async function getWorkflowRuns(
 
 	return data.workflow_runs.map((run) => ({
 		id: run.id,
+		provider: "github-actions" as const,
 		name: run.name ?? "Unknown",
 		workflowId: run.workflow_id,
 		status: run.status as RunInfo["status"],
@@ -265,7 +266,7 @@ export async function getCheckRunsWithSummaries(
 					startLine: a.start_line,
 					endLine: a.end_line,
 					level: a.annotation_level as CheckAnnotation["level"],
-					message: a.message,
+					message: a.message ?? "",
 					title: a.title ?? "",
 				}));
 			} catch {
@@ -310,7 +311,7 @@ export async function getFailedLogs(
 			const response = await octokit.rest.actions.downloadJobLogsForWorkflowRun({
 				owner,
 				repo,
-				job_id: job.id,
+				job_id: job.id as number,
 			});
 			const text = typeof response.data === "string"
 				? response.data
@@ -359,6 +360,7 @@ export async function getRecentMainRuns(
 
 	return data.workflow_runs.map((run) => ({
 		id: run.id,
+		provider: "github-actions" as const,
 		name: run.name ?? "Unknown",
 		workflowId: run.workflow_id,
 		status: run.status as RunInfo["status"],
@@ -391,7 +393,7 @@ export async function getFailureContext(
 	// 2. Get failed jobs + steps for each failed run
 	const failedRunDetails = await Promise.all(
 		failedRuns.map(async (run) => {
-			const jobs = await getRunJobs(octokit, owner, repo, run.id);
+			const jobs = await getRunJobs(octokit, owner, repo, run.id as number);
 			return {
 				runName: run.name,
 				runUrl: run.url,
@@ -413,7 +415,7 @@ export async function getFailureContext(
 	if (opts?.includeLogs) {
 		const logChunks: string[] = [];
 		for (const run of failedRuns) {
-			const logs = await getFailedLogs(octokit, owner, repo, run.id, opts.maxLogBytes);
+			const logs = await getFailedLogs(octokit, owner, repo, run.id as number, opts.maxLogBytes);
 			if (logs) logChunks.push(logs);
 		}
 		failedLogs = logChunks.join("\n\n") || null;

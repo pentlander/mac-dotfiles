@@ -6,6 +6,9 @@
   "pi": {
     "extensions": ["./index.ts"]
   },
+  "scripts": {
+    "test": "node --test test-buildkite.mjs"
+  },
   "dependencies": {
     "@octokit/rest": "^21.1.1"
   }

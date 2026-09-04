@@ -2,7 +2,7 @@
 
 export type ChangePhase = "idle" | "pr_ci" | "post_merge_ci" | "observability";
 
-// ---- GitHub CI types ----
+// ---- CI provider types ----
 
 export type CIStatus = "pending" | "queued" | "in_progress" | "completed";
 export type CIConclusion =
@@ -15,9 +15,10 @@ export type CIConclusion =
 	| null;
 
 export interface RunInfo {
-	id: number;
+	id: string | number;
+	provider: "github-actions" | "buildkite";
 	name: string;
-	workflowId: number;
+	workflowId?: number;
 	status: CIStatus;
 	conclusion: CIConclusion;
 	url: string;
@@ -25,11 +26,14 @@ export interface RunInfo {
 	startedAt: string;
 	updatedAt: string;
 	jobs: JobInfo[];
+	organizationSlug?: string;
+	pipelineSlug?: string;
+	buildNumber?: number;
 }
 
 export interface JobInfo {
-	id: number;
-	runId: number;
+	id: string | number;
+	runId: string | number;
 	name: string;
 	status: CIStatus;
 	conclusion: CIConclusion;
@@ -64,10 +68,9 @@ export interface CheckRunSummary {
 
 
 /** Aggregated failure context for the analyzer subagent.
- * Note: $GITHUB_STEP_SUMMARY is NOT available via the API.
- * We rely on annotations (::error::/::warning::), job/step structure, and raw logs. */
+ * Sources vary by CI provider; job/step structure and raw logs are always preferred. */
 export interface FailureContext {
-	/** Failed workflow runs with their jobs and steps */
+	/** Failed CI runs with their jobs and steps */
 	failedRuns: Array<{
 		runName: string;
 		runUrl: string;
@@ -77,7 +80,7 @@ export interface FailureContext {
 			failedSteps: Array<{ name: string; number: number }>;
 		}>;
 	}>;
-	/** Annotations from check runs (::error::/::warning:: workflow commands) — best structured data */
+	/** Provider annotations when available */
 	annotations: CheckAnnotation[];
 	/** Raw logs from failed jobs (only on escalation) */
 	failedLogs: string | null;
@@ -206,6 +209,7 @@ export interface MonitorState {
 	prUrl?: string;
 	prTitle?: string;
 	prBody?: string;
+	baseBranch?: string;
 	headSha?: string;
 	mergeSha?: string;
 	runs: RunInfo[];
