@@ -25,6 +25,10 @@ const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const JOURNAL_MAX_BYTES = 256 * 1024;
 const WATCH_MAX_TIMEOUT_SECONDS = 3600;
 const WATCH_DEFAULT_MAX_BYTES = 16 * 1024;
+const COMPLETION_NOTIFICATION_TTL_MS = positiveNumber(
+  process.env.PI_BACKGROUND_NOTIFICATION_TTL_SECONDS,
+  15 * 60,
+) * 1000;
 
 const BashParams = Type.Object({
   command: Type.String({ description: "Bash command to execute" }),
@@ -232,6 +236,8 @@ interface Job {
   exitEvent?: ExitEvent;
   changeVersion: number;
   changeWaiters: Set<() => void>;
+  notificationSentAt?: number;
+  notificationConsumedAt?: number;
 }
 
 function positiveNumber(value: string | undefined, fallback: number): number {
@@ -368,6 +374,17 @@ class JobManager {
     if (this.jobs.has(id)) return this.jobs.get(id);
     const matches = [...this.jobs.values()].filter((job) => job.id.startsWith(id) || job.name === id);
     return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  markObserved(job: Job): void {
+    job.notificationConsumedAt = Date.now();
+  }
+
+  completionMessageIsCurrent(jobId: string, createdAt: number, expiresAt: number, now = Date.now()): boolean {
+    if (expiresAt <= now) return false;
+    const job = this.jobs.get(jobId);
+    if (!job) return true;
+    return !job.notificationConsumedAt || job.notificationConsumedAt < createdAt;
   }
 
   async start(params: {
@@ -686,8 +703,7 @@ class JobManager {
         `${job.name} (${job.id}) ${success ? "completed" : `stopped: ${event.reason}`}. Log: ${job.logPath}`,
         unexpected ? "warning" : "info",
       );
-      const signalMode = job.notify === "ui" && unexpected ? "next-turn" : job.notify;
-      if (signalMode !== "ui") this.signalAgent(job, event, signalMode);
+      if (job.notify !== "ui") this.signalAgent(job, event, job.notify);
     }
     this.pruneCompleted();
   }
@@ -701,13 +717,25 @@ class JobManager {
       `Log: ${job.logPath}`,
       ...(output ? [`Trailing output:\n${output}`] : []),
     ].join("\n");
+    const createdAt = Date.now();
+    const expiresAt = createdAt + COMPLETION_NOTIFICATION_TTL_MS;
+    job.notificationSentAt = createdAt;
+    job.notificationConsumedAt = undefined;
     try {
       this.pi.sendMessage(
         {
           customType: "supervised-bash-completion",
           content,
           display: false,
-          details: { jobId: job.id, name: job.name, status, exitCode: event.exitCode, signal: event.signal },
+          details: {
+            jobId: job.id,
+            name: job.name,
+            status,
+            exitCode: event.exitCode,
+            signal: event.signal,
+            createdAt,
+            expiresAt,
+          },
         },
         mode === "wake"
           ? { deliverAs: "followUp", triggerTurn: true }
@@ -814,6 +842,35 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     manager.setContext(ctx);
   });
   pi.on("session_shutdown", (event) => manager.shutdown(event.reason));
+  pi.on("context", (event) => {
+    const now = Date.now();
+    const seenJobs = new Set<string>();
+    const keep = new Set<number>();
+    for (let index = event.messages.length - 1; index >= 0; index -= 1) {
+      const message = event.messages[index] as typeof event.messages[number] & {
+        role?: string;
+        customType?: string;
+        timestamp?: number;
+        details?: { jobId?: unknown; createdAt?: unknown; expiresAt?: unknown };
+      };
+      if (message.role !== "custom" || message.customType !== "supervised-bash-completion") {
+        keep.add(index);
+        continue;
+      }
+      const jobId = typeof message.details?.jobId === "string" ? message.details.jobId : "";
+      const createdAt = typeof message.details?.createdAt === "number"
+        ? message.details.createdAt
+        : typeof message.timestamp === "number" ? message.timestamp : 0;
+      const expiresAt = typeof message.details?.expiresAt === "number"
+        ? message.details.expiresAt
+        : createdAt + COMPLETION_NOTIFICATION_TTL_MS;
+      if (!jobId || seenJobs.has(jobId) || !manager.completionMessageIsCurrent(jobId, createdAt, expiresAt, now)) continue;
+      seenJobs.add(jobId);
+      keep.add(index);
+    }
+    if (keep.size === event.messages.length) return;
+    return { messages: event.messages.filter((_message, index) => keep.has(index)) };
+  });
 
   pi.registerShortcut("ctrl+shift+b", {
     description: "Promote the newest foreground bash command to the background",
@@ -961,6 +1018,9 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     description: "List supervised bash jobs in this Pi session or inspect one job.",
     parameters: JobIdParams,
     async execute(_id, params) {
+      const job = params.id ? manager.find(params.id) : undefined;
+      if (params.id && !job) throw new Error(`No unique job matches ${params.id}`);
+      if (job) manager.markObserved(job);
       return { content: [{ type: "text", text: manager.formatJobs(params.id) }], details: {} };
     },
   });
@@ -985,6 +1045,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     async execute(_id, params, signal, onUpdate) {
       const job = manager.find(params.id);
       if (!job) throw new Error(`No unique job matches ${params.id}`);
+      manager.markObserved(job);
       let updateTimer: NodeJS.Timeout | undefined;
       const emitProgress = () => {
         if (!onUpdate || updateTimer) return;
@@ -1053,6 +1114,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     async execute(_id, params) {
       const job = manager.find(params.id);
       if (!job) throw new Error(`No unique job matches ${params.id}`);
+      manager.markObserved(job);
       return {
         content: [{ type: "text", text: manager.logs(job, params.lines ?? 200) }],
         details: { jobId: job.id, logPath: job.logPath },
@@ -1068,6 +1130,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
     async execute(_id, params) {
       const job = manager.find(params.id);
       if (!job) throw new Error(`No unique job matches ${params.id}`);
+      manager.markObserved(job);
       const event = await manager.stop(job, params.reason ?? "requested");
       return {
         content: [{ type: "text", text: `Stopped ${job.name} (${job.id}): ${event.reason}` }],
@@ -1093,6 +1156,7 @@ export default function supervisedBashExtension(pi: ExtensionAPI) {
         ctx.ui.notify(`No unique job matches ${command.id}`, "error");
         return;
       }
+      manager.markObserved(job);
       if (command.action === "logs") {
         ctx.ui.notify(manager.logs(job, command.lines ?? 100), "info");
         return;

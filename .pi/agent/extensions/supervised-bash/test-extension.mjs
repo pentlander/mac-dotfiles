@@ -124,7 +124,7 @@ test("cancelling bg_watch leaves the job running", async () => {
   await harness.events.get("session_shutdown")({ reason: "quit" }, harness.ctx);
 });
 
-test("next-turn and failure completion signals contain final output", async () => {
+test("completion signals are explicit, expiring, and supersedable", async () => {
   const harness = createHarness();
   const launch = await execute(
     harness.tools.get("bash"),
@@ -155,10 +155,25 @@ test("next-turn and failure completion signals contain final output", async () =
     { id: failed.details.jobId, timeout: 2 },
     harness.ctx,
   );
-  assert.equal(harness.messages.length, 2);
-  assert.equal(harness.messages[1].options.deliverAs, "nextTurn");
-  assert.match(harness.messages[1].message.content, /failed-signal/);
-  assert.match(harness.messages[1].message.content, /Exit code: 7/);
+  assert.equal(harness.messages.length, 1, "default UI notifications must not enter model context");
+
+  const completion = {
+    role: "custom",
+    timestamp: harness.messages[0].message.details.createdAt,
+    ...harness.messages[0].message,
+  };
+  const initialContext = harness.events.get("context")({ messages: [completion] }, harness.ctx);
+  assert.equal(initialContext, undefined, "fresh unobserved completion should remain in context");
+  await execute(harness.tools.get("bg_status"), { id: launch.details.jobId }, harness.ctx);
+  const observedContext = harness.events.get("context")({ messages: [completion] }, harness.ctx);
+  assert.deepEqual(observedContext.messages, [], "explicit status inspection supersedes the completion message");
+
+  const expired = {
+    ...completion,
+    details: { ...completion.details, expiresAt: Date.now() - 1 },
+  };
+  const expiredContext = harness.events.get("context")({ messages: [expired] }, harness.ctx);
+  assert.deepEqual(expiredContext.messages, []);
 
   const wake = await execute(
     harness.tools.get("bash"),
@@ -170,8 +185,8 @@ test("next-turn and failure completion signals contain final output", async () =
     { id: wake.details.jobId, timeout: 2 },
     harness.ctx,
   );
-  assert.equal(harness.messages.length, 3);
-  assert.deepEqual(harness.messages[2].options, { deliverAs: "followUp", triggerTurn: true });
+  assert.equal(harness.messages.length, 2);
+  assert.deepEqual(harness.messages[1].options, { deliverAs: "followUp", triggerTurn: true });
 
   await harness.events.get("session_shutdown")({ reason: "quit" }, harness.ctx);
 });

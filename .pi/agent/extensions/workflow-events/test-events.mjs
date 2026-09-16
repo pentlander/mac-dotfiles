@@ -16,6 +16,7 @@ const jiti = createJiti(import.meta.url, {
   },
 });
 const extension = await jiti.import("./index.ts", { default: true });
+const registry = await jiti.import("../goal-lifecycle/registry.ts");
 const cli = path.join(path.dirname(new URL(import.meta.url).pathname), "event-cli.mjs");
 
 function runCli(args, environment) {
@@ -46,7 +47,7 @@ function harness(environment) {
       events.set(name, handler);
     },
   };
-  extension(pi);
+  extension(pi, { cmux: null });
   const ctx = {
     cwd: "/tmp/project",
     sessionManager: {
@@ -146,6 +147,64 @@ test("jj state events query identifiers without retaining the command line", () 
     assert.match(injected.message.content, /bookmarks push-change123/);
   } finally {
     app.restoreEnvironment();
+  }
+});
+
+test("external-run transitions stay bound to the originating parked goal and supersede older states", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-events-"));
+  const environment = {
+    PI_WORKFLOW_STATE_DIR: root,
+    CMUX_WORKSPACE_ID: "goal-workspace",
+    CMUX_SURFACE_ID: "pi-surface",
+    PI_SESSION_ID: "goal-session",
+  };
+  const previousRoot = process.env.PI_WORKFLOW_STATE_DIR;
+  process.env.PI_WORKFLOW_STATE_DIR = root;
+  const now = new Date().toISOString();
+  registry.writeGoal({
+    version: 1,
+    id: "goal-external",
+    name: "External run goal",
+    slug: "external-run-goal",
+    status: "parked",
+    createdAt: now,
+    updatedAt: now,
+    repositoryRoot: "/tmp/repo",
+    jj: {
+      workspaceRoot: "/tmp/repo-workspace",
+      workspaceName: "external-run",
+      changeId: "change-external",
+      commitId: "commit-external",
+      ancestry: "independent",
+    },
+    pi: { sessionId: "goal-session", cwd: "/tmp/repo-workspace" },
+    cmux: { workspaceId: "goal-workspace", surfaceId: "pi-surface" },
+    externalRuns: [],
+  });
+  const app = harness(environment);
+  try {
+    const queued = JSON.parse(runCli([
+      "external-run", "--provider", "antithesis", "--run-id", "run-42",
+      "--status", "queued", "--goal", "goal-external",
+    ], { ...environment, CMUX_WORKSPACE_ID: "external-workspace", CMUX_SURFACE_ID: "external-surface" }));
+    assert.equal(queued.routed, true);
+    assert.equal(queued.goalId, "goal-external");
+
+    const passed = JSON.parse(runCli([
+      "external-run", "--provider", "antithesis", "--run-id", "run-42",
+      "--status", "passed",
+    ], { ...environment, CMUX_WORKSPACE_ID: "", CMUX_SURFACE_ID: "" }));
+    assert.equal(passed.routed, true);
+    assert.equal(passed.goalId, "goal-external");
+
+    const injected = app.events.get("before_agent_start")({}, app.ctx);
+    assert.match(injected.message.content, /antithesis run run-42 is now passed/);
+    assert.equal(injected.message.content.includes("queued"), false);
+    assert.equal(registry.readGoal("goal-external").externalRuns[0].status, "passed");
+  } finally {
+    app.restoreEnvironment();
+    if (previousRoot === undefined) delete process.env.PI_WORKFLOW_STATE_DIR;
+    else process.env.PI_WORKFLOW_STATE_DIR = previousRoot;
   }
 });
 

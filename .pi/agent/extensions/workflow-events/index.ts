@@ -1,8 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { execFile } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { DirectCmuxTransport, cmuxCommand, type CmuxTransport } from "../../lib/cmux-rpc.js";
+import {
+  latestWorkflowEventSequence,
+  openWorkflowDatabase,
+  workflowDatabasePath,
+  workflowEventsAfter,
+} from "../../lib/workflow-store.mjs";
 
 interface WorkflowEvent {
   version: 1;
@@ -15,36 +19,24 @@ interface WorkflowEvent {
 }
 
 interface PersistedState {
-  version: 1;
+  version: 2;
   workspaceId: string;
-  offset: number;
+  lastSequence: number;
   pending: WorkflowEvent[];
 }
 
 const STATE_ENTRY_TYPE = "workflow-events-state";
 const STATUS_KEY = "terminal-events";
 const MAX_PENDING_EVENTS = 20;
-const MAX_READ_BYTES = 1024 * 1024;
+const READ_BATCH_SIZE = 1000;
+const MAX_BATCHES_PER_READ = 10;
+const PENDING_EVENT_TTL_MS = 24 * 60 * 60 * 1000;
 
 function firstString(value: unknown, maximum = 4096): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed || Buffer.byteLength(trimmed, "utf8") > maximum || /\p{Cc}/u.test(trimmed)) return undefined;
   return trimmed;
-}
-
-function safeWorkspaceId(value: string): string {
-  return /^[A-Za-z0-9_-]+$/.test(value) ? value : "invalid-workspace";
-}
-
-function stateRoot(): string {
-  return process.env.PI_WORKFLOW_EVENT_STATE_DIR
-    ? path.resolve(process.env.PI_WORKFLOW_EVENT_STATE_DIR)
-    : path.join(os.homedir(), ".local/state/pi-workflow");
-}
-
-function eventFile(workspaceId: string): string {
-  return path.join(stateRoot(), "events", `${safeWorkspaceId(workspaceId)}.jsonl`);
 }
 
 function eventIsValid(value: unknown, workspaceId: string): value is WorkflowEvent {
@@ -94,11 +86,25 @@ function samePr(left: WorkflowEvent, right: WorkflowEvent): boolean {
     && left.data.number === right.data.number;
 }
 
+function sameExternalRun(left: WorkflowEvent, right: WorkflowEvent): boolean {
+  return left.type === "external-run-status"
+    && right.type === "external-run-status"
+    && left.data.provider === right.data.provider
+    && left.data.runId === right.data.runId;
+}
+
+function eventIsFresh(event: WorkflowEvent, now = Date.now()): boolean {
+  const timestamp = Date.parse(event.timestamp);
+  return Number.isFinite(timestamp) && now - timestamp <= PENDING_EVENT_TTL_MS;
+}
+
 function addPending(pending: WorkflowEvent[], event: WorkflowEvent): WorkflowEvent[] {
-  if (pending.some((candidate) => candidate.id === event.id)) return pending;
-  let next = pending;
+  const fresh = pending.filter((candidate) => eventIsFresh(candidate));
+  if (!eventIsFresh(event) || fresh.some((candidate) => candidate.id === event.id)) return fresh;
+  let next = fresh;
   if (event.type === "jj-state-changed") next = next.filter((candidate) => candidate.type !== "jj-state-changed");
   if (event.type.startsWith("pr-")) next = next.filter((candidate) => !samePr(candidate, event));
+  if (event.type === "external-run-status") next = next.filter((candidate) => !sameExternalRun(candidate, event));
   return [...next, event].slice(-MAX_PENDING_EVENTS);
 }
 
@@ -128,155 +134,159 @@ function formatEvent(event: WorkflowEvent): string {
       : [];
     return `The sibling terminal changed the jj working copy after ${reason}: @ is change ${changeId}, commit ${commitId}${bookmarks.length ? `, bookmarks ${bookmarks.join(", ")}` : ""}.`;
   }
+  if (event.type === "external-run-status") {
+    const provider = stringData(event, "provider", 64) || "external";
+    const runId = stringData(event, "runId", 256) || "unknown";
+    const status = stringData(event, "status", 64) || "updated";
+    return `${provider} run ${runId} is now ${status}.`;
+  }
   return `The sibling terminal recorded a ${event.type} workflow event.`;
 }
 
-function cmuxExecutable(): string {
-  return process.env.CMUX_BUNDLED_CLI_PATH || process.env.CMUX_PI_CMUX_BIN || "cmux";
+interface WorkflowEventDependencies {
+  cmux?: CmuxTransport | null;
 }
 
-function runCmux(args: string[]): void {
-  execFile(cmuxExecutable(), args, { timeout: 3000 }, () => {});
-}
-
-export default function workflowEventsExtension(pi: ExtensionAPI): void {
+export default function workflowEventsExtension(pi: ExtensionAPI, dependencies: WorkflowEventDependencies = {}): void {
   const resolvedWorkspaceId = firstString(process.env.CMUX_WORKSPACE_ID, 128);
   const surfaceId = firstString(process.env.CMUX_SURFACE_ID, 128);
   if (!resolvedWorkspaceId) return;
   const workspaceId: string = resolvedWorkspaceId;
+  const cmux = "cmux" in dependencies
+    ? dependencies.cmux ?? null
+    : process.env.CMUX_SOCKET_PATH && process.env.CMUX_SOCKET_CAPABILITY
+      ? new DirectCmuxTransport()
+      : null;
 
-  const file = eventFile(workspaceId);
-  let offset = 0;
+  let database: DatabaseSync | undefined;
+  let lastSequence = 0;
   let pending: WorkflowEvent[] = [];
   let initialized = false;
-  let watching = false;
-
-  function fileSize(): number {
-    try {
-      return fs.statSync(file).size;
-    } catch {
-      return 0;
-    }
-  }
+  let watchTimer: NodeJS.Timeout | undefined;
+  let pendingNativeStatus: string | null | undefined;
+  let nativeStatusDrain: Promise<void> | undefined;
+  let nativeStatusWarningShown = false;
 
   function persist(): void {
-    const state: PersistedState = { version: 1, workspaceId, offset, pending };
+    const state: PersistedState = { version: 2, workspaceId, lastSequence, pending };
     pi.appendEntry(STATE_ENTRY_TYPE, state);
   }
 
+  function startNativeStatusDrain(): void {
+    if (!cmux || nativeStatusDrain) return;
+    nativeStatusDrain = (async () => {
+      while (pendingNativeStatus !== undefined) {
+        const label = pendingNativeStatus;
+        pendingNativeStatus = undefined;
+        try {
+          if (label === null) {
+            await cmux.command(cmuxCommand("clear_status", [STATUS_KEY, `--tab=${workspaceId}`]));
+          } else {
+            await cmux.command(cmuxCommand("set_status", [
+              STATUS_KEY,
+              label,
+              "--color=#FF9F0A",
+              "--priority=70",
+              `--tab=${workspaceId}`,
+            ]));
+          }
+        } catch (error) {
+          if (!nativeStatusWarningShown) {
+            nativeStatusWarningShown = true;
+            process.emitWarning(`Could not update cmux workflow-event status: ${String(error)}`);
+          }
+        }
+      }
+    })().finally(() => {
+      nativeStatusDrain = undefined;
+      if (pendingNativeStatus !== undefined) startNativeStatusDrain();
+    });
+  }
+
   function updateNativeStatus(): void {
-    if (pending.length === 0) {
-      runCmux(["clear-status", STATUS_KEY, "--workspace", workspaceId]);
-      return;
-    }
-    const label = pending.length === 1 ? "1 terminal event" : `${pending.length} terminal events`;
-    runCmux([
-      "set-status", STATUS_KEY, label,
-      "--color", "#FF9F0A",
-      "--priority", "70",
-      "--workspace", workspaceId,
-    ]);
+    if (!cmux) return;
+    pendingNativeStatus = pending.length === 0
+      ? null
+      : pending.length === 1 ? "1 workflow event" : `${pending.length} workflow events`;
+    startNativeStatusDrain();
   }
 
   function restore(ctx: ExtensionContext): void {
+    if (!database) return;
     const entries = ctx.sessionManager.getEntries();
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index] as typeof entries[number] & { customType?: string; data?: unknown };
       if (entry.type !== "custom" || entry.customType !== STATE_ENTRY_TYPE) continue;
       const saved = entry.data as Partial<PersistedState> | undefined;
-      if (saved?.version !== 1 || saved.workspaceId !== workspaceId || typeof saved.offset !== "number" || !Number.isSafeInteger(saved.offset)) continue;
-      offset = Math.max(0, saved.offset || 0);
+      if (saved?.version !== 2 || saved.workspaceId !== workspaceId || typeof saved.lastSequence !== "number" || !Number.isSafeInteger(saved.lastSequence)) continue;
+      lastSequence = Math.max(0, saved.lastSequence);
       pending = Array.isArray(saved.pending)
-        ? saved.pending.filter((event) => eventIsValid(event, workspaceId)).map(boundedEvent).filter((event): event is WorkflowEvent => Boolean(event)).slice(-MAX_PENDING_EVENTS)
+        ? saved.pending.filter((event) => eventIsValid(event, workspaceId)).map(boundedEvent).filter((event): event is WorkflowEvent => event !== null).filter((event) => eventIsFresh(event)).slice(-MAX_PENDING_EVENTS)
         : [];
       initialized = true;
       break;
     }
-    if (!initialized) {
-      offset = fileSize();
-      pending = [];
+    const latest = latestWorkflowEventSequence(database, workspaceId);
+    if (!initialized || lastSequence > latest) {
+      lastSequence = latest;
+      if (!initialized) pending = [];
       initialized = true;
-      persist();
-    }
-    if (offset > fileSize()) {
-      offset = 0;
       persist();
     }
     updateNativeStatus();
   }
 
   function readAvailable(): void {
-    if (!initialized) return;
-    const size = fileSize();
-    if (size < offset) offset = 0;
-    if (size <= offset) return;
-
-    let start = offset;
-    if (size - start > MAX_READ_BYTES) start = size - MAX_READ_BYTES;
-    const length = size - start;
-    const descriptor = fs.openSync(file, "r");
-    let buffer: Buffer;
-    try {
-      buffer = Buffer.alloc(length);
-      fs.readSync(descriptor, buffer, 0, length, start);
-    } finally {
-      fs.closeSync(descriptor);
-    }
-    if (start !== offset) {
-      const firstNewline = buffer.indexOf(0x0a);
-      if (firstNewline < 0) {
-        offset = size;
-        persist();
-        return;
-      }
-      start += firstNewline + 1;
-      buffer = buffer.subarray(firstNewline + 1);
-    }
-    const finalNewline = buffer.lastIndexOf(0x0a);
-    if (finalNewline < 0) return;
-    const complete = buffer.subarray(0, finalNewline + 1);
-    offset = start + complete.byteLength;
-
+    if (!initialized || !database) return;
+    let advanced = false;
     let changed = false;
-    for (const line of complete.toString("utf8").split("\n")) {
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
+    for (let batch = 0; batch < MAX_BATCHES_PER_READ; batch += 1) {
+      const rows = workflowEventsAfter(database, workspaceId, lastSequence, READ_BATCH_SIZE);
+      if (!rows.length) break;
+      for (const row of rows) {
+        lastSequence = row.sequence;
+        advanced = true;
+        if (!eventIsValid(row.event, workspaceId)) continue;
+        const event = boundedEvent(row.event);
+        if (!event || event.sourceSurfaceId === surfaceId) continue;
+        const next = addPending(pending, event);
+        if (next !== pending) {
+          pending = next;
+          changed = true;
+        }
       }
-      if (!eventIsValid(parsed, workspaceId)) continue;
-      const event = boundedEvent(parsed);
-      if (!event || event.sourceSurfaceId === surfaceId) continue;
-      const next = addPending(pending, event);
-      if (next !== pending) {
-        pending = next;
-        changed = true;
-      }
+      if (rows.length < READ_BATCH_SIZE) break;
     }
-    persist();
+    if (advanced) persist();
     if (changed) updateNativeStatus();
   }
 
+  function tryReadAvailable(): void {
+    try {
+      readAvailable();
+    } catch {
+      // A later tick or user turn retries transient SQLite contention.
+    }
+  }
+
   function startWatching(): void {
-    if (watching) return;
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.watchFile(file, { interval: 500, persistent: false }, () => readAvailable());
-    watching = true;
-    readAvailable();
+    if (watchTimer) return;
+    watchTimer = setInterval(tryReadAvailable, 500);
+    watchTimer.unref();
+    tryReadAvailable();
   }
 
   function stopWatching(): void {
-    if (!watching) return;
-    fs.unwatchFile(file);
-    watching = false;
+    if (watchTimer) clearInterval(watchTimer);
+    watchTimer = undefined;
+    database?.close();
+    database = undefined;
   }
 
   pi.registerCommand("terminal-events", {
     description: "Show sanitized workflow events pending from sibling cmux terminal surfaces",
     handler: async (_args, ctx) => {
-      readAvailable();
+      tryReadAvailable();
       if (!pending.length) {
         ctx.ui.notify("No pending terminal workflow events", "info");
         return;
@@ -286,12 +296,13 @@ export default function workflowEventsExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    database = openWorkflowDatabase();
     restore(ctx);
     startWatching();
   });
 
   pi.on("before_agent_start", (_event, _ctx) => {
-    readAvailable();
+    tryReadAvailable();
     if (!pending.length) return;
     const consumed = pending;
     pending = [];
@@ -316,4 +327,4 @@ export default function workflowEventsExtension(pi: ExtensionAPI): void {
   });
 }
 
-export { addPending, eventFile, eventIsValid, formatEvent };
+export { addPending, eventIsValid, formatEvent, workflowDatabasePath };

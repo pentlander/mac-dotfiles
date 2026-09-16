@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { execFileSync } from "node:child_process";
+import {
+  appendWorkflowEvent,
+  openWorkflowDatabase,
+  routeExternalRunTransition,
+  workflowDatabasePath,
+} from "../../lib/workflow-store.mjs";
 
 const VERSION = 1;
 const PR_ACTIONS = new Set(["created", "updated", "unchanged", "merged"]);
@@ -18,6 +21,7 @@ function usage(exitCode = 0) {
   output.write(`Usage:\n`);
   output.write(`  pi-workflow-event pr --action <created|updated|unchanged|merged> --repo OWNER/REPO --url URL [--branch NAME] [--change ID]\n`);
   output.write(`  pi-workflow-event jj-state --reason <operation>\n`);
+  output.write(`  pi-workflow-event external-run --provider <buildkite|spacelift|antithesis|canary> --run-id ID --status STATUS [--url URL] [--goal GOAL_ID]\n`);
   process.exit(exitCode);
 }
 
@@ -46,16 +50,6 @@ function safeWorkspaceId(value) {
   if (!candidate) return null;
   if (/^[A-Za-z0-9_-]+$/.test(candidate)) return candidate;
   return crypto.createHash("sha256").update(candidate).digest("hex");
-}
-
-function stateRoot() {
-  return process.env.PI_WORKFLOW_EVENT_STATE_DIR
-    ? path.resolve(process.env.PI_WORKFLOW_EVENT_STATE_DIR)
-    : path.join(os.homedir(), ".local/state/pi-workflow");
-}
-
-function eventFile(workspaceId) {
-  return path.join(stateRoot(), "events", `${safeWorkspaceId(workspaceId)}.jsonl`);
 }
 
 function runJj(args, cwd) {
@@ -117,6 +111,18 @@ function prState(options) {
   };
 }
 
+function externalRunState(options) {
+  const provider = bounded(options.get("provider"), 64, "external-run provider")?.toLowerCase();
+  if (!provider || !/^[a-z0-9][a-z0-9_-]*$/.test(provider)) throw new Error("Invalid external-run provider");
+  const runId = bounded(options.get("run-id"), 256, "external-run ID");
+  const status = bounded(options.get("status"), 64, "external-run status");
+  const url = bounded(options.get("url"), 2048, "external-run URL");
+  const goalId = bounded(options.get("goal"), 128, "goal ID");
+  if (!runId || !status) throw new Error("External-run ID and status are required");
+  if (url && !/^https?:\/\//i.test(url)) throw new Error("External-run URL must use HTTP or HTTPS");
+  return { provider, runId, status, ...(url ? { url } : {}), ...(goalId ? { goalId } : {}) };
+}
+
 function appendEvent(payload) {
   const workspaceId = safeWorkspaceId(process.env.CMUX_WORKSPACE_ID);
   if (!workspaceId) return { recorded: false, reason: "outside-cmux" };
@@ -130,32 +136,40 @@ function appendEvent(payload) {
     type: payload.type,
     data: payload.data,
   };
-  const directory = path.dirname(eventFile(workspaceId));
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  fs.chmodSync(directory, 0o700);
-  const file = eventFile(workspaceId);
-  const descriptor = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_WRONLY, 0o600);
+  const db = openWorkflowDatabase();
   try {
-    fs.fchmodSync(descriptor, 0o600);
-    fs.writeSync(descriptor, `${JSON.stringify(event)}\n`, null, "utf8");
+    appendWorkflowEvent(db, event);
   } finally {
-    fs.closeSync(descriptor);
+    db.close();
   }
-  return { recorded: true, file, event };
+  return { recorded: true, database: workflowDatabasePath(), event };
 }
 
 function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || command === "--help" || command === "-h") usage(0);
-  let payload;
-  if (command === "pr") payload = prState(optionMap(rest));
+  let result;
+  if (command === "pr") result = appendEvent(prState(optionMap(rest)));
   else if (command === "jj-state") {
     const options = optionMap(rest);
-    payload = jjState(bounded(options.get("reason"), 32, "jj reason"));
+    result = appendEvent(jjState(bounded(options.get("reason"), 32, "jj reason")));
+  } else if (command === "external-run") {
+    const transition = externalRunState(optionMap(rest));
+    const db = openWorkflowDatabase();
+    try {
+      result = routeExternalRunTransition(db, {
+        ...transition,
+        workspaceId: safeWorkspaceId(process.env.CMUX_WORKSPACE_ID) || undefined,
+        sessionId: bounded(process.env.PI_SESSION_ID, 128, "Pi session ID"),
+        sourceSurfaceId: bounded(process.env.CMUX_SURFACE_ID, 128, "surface ID"),
+      });
+    } finally {
+      db.close();
+    }
+    if (!result.routed) throw new Error("No goal binding was found for this external run or invocation context");
   } else throw new Error(`Unknown command: ${command}`);
 
-  const result = appendEvent(payload);
-  if (process.env.PI_WORKFLOW_EVENT_JSON === "1") process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (process.env.PI_WORKFLOW_EVENT_JSON === "1") process.stdout.write(`${JSON.stringify({ ...result, database: workflowDatabasePath() })}\n`);
 }
 
 try {

@@ -19,6 +19,7 @@ const {
 	mapBuildkiteBuild,
 } = await jiti.import("./buildkite.ts");
 const extension = await jiti.import("./index.ts", { default: true });
+const { externalRunStatus } = await jiti.import("./monitor.ts");
 
 function rawBuild(overrides = {}) {
 	return {
@@ -47,6 +48,13 @@ test("maps Buildkite builds and jobs into monitor runs", () => {
 	const failed = mapBuildkiteBuild(rawBuild({ state: "failed", finished_at: "2026-01-01T00:03:00Z" }));
 	assert.equal(failed.status, "completed");
 	assert.equal(failed.conclusion, "failure");
+});
+
+test("maps Buildkite states to stable external-run transitions", () => {
+	assert.equal(externalRunStatus(mapBuildkiteBuild(rawBuild())), "running");
+	assert.equal(externalRunStatus(mapBuildkiteBuild(rawBuild({ state: "scheduled" }))), "queued");
+	assert.equal(externalRunStatus(mapBuildkiteBuild(rawBuild({ state: "passed" }))), "passed");
+	assert.equal(externalRunStatus(mapBuildkiteBuild(rawBuild({ state: "failed" }))), "failed");
 });
 
 test("keeps only the newest rebuild for each pipeline and requests the commit", async () => {

@@ -74,4 +74,6 @@ Raw counts are only directly comparable when audit windows and activity levels a
 
 ## cmux and sibling-terminal events
 
-The collector reports installation, Pi-hook presence, whether the audit itself ran inside cmux, and aggregate tracked-session lifecycle counts when available. It also counts sanitized workflow-event types from cmux workspace journals. It does not retain event payloads in the audit and does not read terminal screens, commands, keystrokes, browser content, or cmux workspace environment values.
+The collector reports installation, Pi-hook presence, whether the audit itself ran inside cmux, aggregate tracked-session lifecycle counts, and goal-registry status counts when available. It also reports aggregate durable-progress adoption: goals with a ledger, task states, blocked-goal count, and retained-decision count. It never reads or emits objective, task, blocker, or decision text.
+
+It counts sanitized workflow-event types and distinct cmux workspaces from the global workflow database. It does not retain goal names, paths, event payloads, or external-run identifiers in the audit and does not read terminal screens, commands, keystrokes, browser content, or cmux workspace environment values.

@@ -1,0 +1,725 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  DirectCmuxTransport,
+  cmuxCommand,
+  workspaceResult,
+  type CmuxTransport,
+} from "../../lib/cmux-rpc.js";
+import { registerGoalProgress } from "./progress.js";
+import {
+  deleteDoneGoal,
+  deriveWorkspaceDestination,
+  findGoal,
+  goalForContext,
+  goalWorkspacesRoot,
+  listGoals,
+  readGoal,
+  slugifyGoalName,
+  updateGoal,
+  writeGoal,
+  type GoalAncestry,
+  type GoalRecord,
+  type GoalStatus,
+} from "./registry.js";
+
+interface JjSnapshot {
+  repositoryRoot: string;
+  workspaceRoot: string;
+  workspaceName: string;
+  changeId: string;
+  commitId: string;
+}
+
+interface ParsedGoalArgs {
+  name: string;
+  repository?: string;
+}
+
+interface ParsedForkArgs {
+  name: string;
+  ancestry?: Exclude<GoalAncestry, "existing">;
+}
+
+const STATUS_KEY = "goal";
+const STATUS_COLORS: Record<GoalStatus, string> = {
+  creating: "#FFD60A",
+  active: "#30D158",
+  parked: "#FF9F0A",
+  done: "#8E8E93",
+  error: "#FF453A",
+};
+
+function firstString(value: unknown, maximum = 4096): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || Buffer.byteLength(trimmed, "utf8") > maximum || /\p{Cc}/u.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function tokenize(value: string): string[] {
+  const tokens: string[] = [];
+  let token = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let started = false;
+  for (const character of value) {
+    if (escaped) {
+      token += character;
+      escaped = false;
+      started = true;
+      continue;
+    }
+    if (character === "\\" && quote !== "'") {
+      escaped = true;
+      started = true;
+      continue;
+    }
+    if (quote) {
+      if (character === quote) quote = null;
+      else token += character;
+      started = true;
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      if (started && token.length > 0) token += character;
+      else quote = character;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(character)) {
+      if (started) {
+        tokens.push(token);
+        token = "";
+        started = false;
+      }
+      continue;
+    }
+    token += character;
+    started = true;
+  }
+  if (quote || escaped) throw new Error("Unterminated quote or escape");
+  if (started) tokens.push(token);
+  return tokens;
+}
+
+function parseGoalArgs(value: string): ParsedGoalArgs {
+  const words = tokenize(value);
+  const name: string[] = [];
+  let repository: string | undefined;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index];
+    if (word === "--repo") {
+      repository = words[index + 1];
+      index += 1;
+      if (!repository) throw new Error("--repo requires a path");
+    } else if (word.startsWith("--repo=")) {
+      repository = word.slice("--repo=".length);
+      if (!repository) throw new Error("--repo requires a path");
+    } else if (word.startsWith("--")) {
+      throw new Error(`Unknown option: ${word}`);
+    } else {
+      name.push(word);
+    }
+  }
+  return { name: name.join(" ").trim(), ...(repository ? { repository } : {}) };
+}
+
+function parseForkArgs(value: string): ParsedForkArgs {
+  const words = tokenize(value);
+  const name: string[] = [];
+  let ancestry: ParsedForkArgs["ancestry"];
+  for (const word of words) {
+    if (word === "--stacked" || word === "--independent") {
+      const selected = word.slice(2) as ParsedForkArgs["ancestry"];
+      if (ancestry && ancestry !== selected) throw new Error("Choose either --stacked or --independent");
+      ancestry = selected;
+    } else if (word.startsWith("--")) {
+      throw new Error(`Unknown option: ${word}`);
+    } else {
+      name.push(word);
+    }
+  }
+  return { name: name.join(" ").trim(), ...(ancestry ? { ancestry } : {}) };
+}
+
+function normalizedPath(value: string): string {
+  if (value === "~") return process.env.HOME || value;
+  if (value.startsWith("~/")) return path.join(process.env.HOME || "~", value.slice(2));
+  return path.resolve(value);
+}
+
+function canonicalRepositoryRoot(workspaceRoot: string): string {
+  const marker = path.join(workspaceRoot, ".jj", "repo");
+  try {
+    if (fs.statSync(marker).isDirectory()) return workspaceRoot;
+    const target = fs.readFileSync(marker, "utf8").trim();
+    const resolved = path.resolve(path.dirname(marker), target);
+    if (path.basename(resolved) === "repo" && path.basename(path.dirname(resolved)) === ".jj") {
+      return path.dirname(path.dirname(resolved));
+    }
+  } catch {
+    // The jj command already validated the workspace; retain its root as a safe fallback.
+  }
+  return workspaceRoot;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+function commandError(stderr: string, fallback: string): string {
+  return firstString(stderr.split("\n").find((line) => line.trim()), 500) || fallback;
+}
+
+async function inspectJj(pi: ExtensionAPI, requestedRoot: string): Promise<JjSnapshot> {
+  const root = normalizedPath(requestedRoot);
+  const workspace = await pi.exec("jj", ["-R", root, "workspace", "root"], { timeout: 10_000 });
+  if (workspace.code !== 0) throw new Error(commandError(workspace.stderr, `Not a jj workspace: ${root}`));
+  const workspaceRoot = firstString(workspace.stdout, 4096);
+  if (!workspaceRoot) throw new Error("jj returned no workspace root");
+
+  const identity = await pi.exec("jj", [
+    "-R", workspaceRoot, "log", "-r", "@", "--no-graph",
+    "-T", 'change_id.short(12) ++ "\\n" ++ commit_id.short(12) ++ "\\n"',
+  ], { timeout: 10_000 });
+  if (identity.code !== 0) throw new Error(commandError(identity.stderr, "Could not inspect the jj working copy"));
+  const [changeId, commitId] = identity.stdout.trim().split("\n");
+  if (!firstString(changeId, 128) || !firstString(commitId, 128)) throw new Error("jj returned incomplete working-copy identifiers");
+
+  let workspaceName = path.basename(workspaceRoot);
+  const workspaces = await pi.exec("jj", [
+    "-R", workspaceRoot, "workspace", "list",
+    "-T", 'name ++ "\\t" ++ target.commit_id().short(12) ++ "\\n"',
+  ], { timeout: 10_000 });
+  if (workspaces.code === 0) {
+    const match = workspaces.stdout.split("\n")
+      .map((line) => line.split("\t"))
+      .find((parts) => parts[1] === commitId);
+    if (match?.[0]) workspaceName = match[0];
+  }
+
+  return {
+    repositoryRoot: canonicalRepositoryRoot(workspaceRoot),
+    workspaceRoot,
+    workspaceName,
+    changeId,
+    commitId,
+  };
+}
+
+function currentSessionId(ctx: ExtensionContext): string | undefined {
+  return firstString(ctx.sessionManager.getSessionId(), 128) || firstString(process.env.PI_SESSION_ID, 128);
+}
+
+function currentGoal(ctx: ExtensionContext): GoalRecord | null {
+  return goalForContext(
+    firstString(process.env.PI_GOAL_ID, 128),
+    firstString(process.env.CMUX_WORKSPACE_ID, 128),
+    currentSessionId(ctx),
+  );
+}
+
+function withUpdate(goal: GoalRecord, update: Partial<GoalRecord>): GoalRecord {
+  return { ...goal, ...update, updatedAt: new Date().toISOString() };
+}
+
+async function refreshGoalJj(pi: ExtensionAPI, goal: GoalRecord): Promise<GoalRecord> {
+  try {
+    const snapshot = await inspectJj(pi, goal.jj.workspaceRoot);
+    return updateGoal(goal.id, (current) => withUpdate(current, {
+      repositoryRoot: snapshot.repositoryRoot,
+      jj: { ...snapshot, ancestry: current.jj.ancestry },
+    })) || goal;
+  } catch {
+    return goal;
+  }
+}
+
+async function showGoalStatus(cmux: CmuxTransport, goal: GoalRecord): Promise<void> {
+  if (goal.status === "done") {
+    await cmux.command(cmuxCommand("clear_status", [STATUS_KEY, `--tab=${goal.cmux.workspaceId}`]));
+    return;
+  }
+  const label = `${goal.status[0].toUpperCase()}${goal.status.slice(1)}: ${goal.name}`.slice(0, 80);
+  await cmux.command(cmuxCommand("set_status", [
+    STATUS_KEY,
+    label,
+    `--icon=${goal.status === "parked" ? "pause.fill" : "target"}`,
+    `--color=${STATUS_COLORS[goal.status]}`,
+    "--priority=80",
+    `--tab=${goal.cmux.workspaceId}`,
+  ]));
+}
+
+async function showAllGoalStatuses(cmux: CmuxTransport, ctx: ExtensionContext): Promise<void> {
+  const goals = listGoals().filter((goal) => !goal.cmux.workspaceId.startsWith("pending-"));
+  const results = await Promise.allSettled(goals.map((goal) => showGoalStatus(cmux, goal)));
+  const failures = results.filter((result) => result.status === "rejected");
+  if (failures.length) ctx.ui.notify(`Goal state was saved, but ${failures.length} cmux status update${failures.length === 1 ? "" : "s"} failed`, "warning");
+}
+
+async function renameCmuxWorkspace(cmux: CmuxTransport, goal: GoalRecord): Promise<void> {
+  await cmux.rpc("workspace.rename", { workspace_id: goal.cmux.workspaceId, title: goal.name });
+}
+
+function describeGoal(goal: GoalRecord, current = false): string {
+  const marker = current ? "*" : " ";
+  const ancestry = goal.jj.ancestry === "existing" ? "attached" : goal.jj.ancestry;
+  const runs = goal.externalRuns.slice(0, 3).map((run) => `${run.provider}:${run.id}=${run.status}`).join(", ");
+  return [
+    `${marker} [${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`,
+    `    ${goal.jj.workspaceRoot} · ${goal.jj.changeId} · ${ancestry}`,
+    ...(runs ? [`    runs: ${runs}`] : []),
+  ].join("\n");
+}
+
+interface GoalLifecycleDependencies {
+  cmux?: CmuxTransport;
+}
+
+export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: GoalLifecycleDependencies = {}): void {
+  const cmux = dependencies.cmux || new DirectCmuxTransport();
+  registerGoalProgress(pi, cmux, currentGoal);
+
+  pi.registerCommand("goal", {
+    description: "Show, attach, or rename the current goal. Usage: /goal [name] [--repo path]",
+    handler: async (args, ctx) => {
+      let parsed: ParsedGoalArgs;
+      try {
+        parsed = parseGoalArgs(args);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        return;
+      }
+      const existing = currentGoal(ctx);
+      if (!parsed.name && !parsed.repository) {
+        if (!existing) ctx.ui.notify("No goal is attached. Use /goal <name> [--repo path].", "info");
+        else ctx.ui.notify(describeGoal(await refreshGoalJj(pi, existing), true), "info");
+        return;
+      }
+      const workspaceId = firstString(process.env.CMUX_WORKSPACE_ID, 128);
+      if (!workspaceId) {
+        ctx.ui.notify("Goal attachment requires a cmux workspace", "error");
+        return;
+      }
+      const name = firstString(parsed.name || existing?.name, 80);
+      if (!name) {
+        ctx.ui.notify("Goal names must be 1-80 printable characters", "error");
+        return;
+      }
+      try {
+        const snapshot = await inspectJj(pi, parsed.repository || existing?.jj.workspaceRoot || ctx.cwd);
+        const now = new Date().toISOString();
+        const goal: GoalRecord = {
+          version: 1,
+          id: existing?.id || randomUUID(),
+          name,
+          slug: slugifyGoalName(name),
+          status: "active",
+          createdAt: existing?.createdAt || now,
+          updatedAt: now,
+          repositoryRoot: snapshot.repositoryRoot,
+          jj: {
+            ...snapshot,
+            ancestry: existing?.jj.ancestry || "existing",
+          },
+          pi: {
+            sessionId: currentSessionId(ctx),
+            cwd: ctx.cwd,
+          },
+          cmux: {
+            workspaceId,
+            ...(firstString(process.env.CMUX_SURFACE_ID, 128) ? { surfaceId: firstString(process.env.CMUX_SURFACE_ID, 128) } : {}),
+          },
+          externalRuns: existing?.externalRuns || [],
+        };
+        writeGoal(goal);
+        await Promise.all([showAllGoalStatuses(cmux, ctx), renameCmuxWorkspace(cmux, goal)]);
+        ctx.ui.notify(`${existing ? "Updated" : "Attached"} goal: ${goal.name}`, "info");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("goals", {
+    description: "List active, parked, completed, and errored goals",
+    handler: async (_args, ctx) => {
+      const goals = listGoals();
+      const selected = currentGoal(ctx);
+      if (!goals.length) {
+        ctx.ui.notify("No registered goals", "info");
+        return;
+      }
+      ctx.ui.notify(goals.map((goal) => describeGoal(goal, goal.id === selected?.id)).join("\n"), "info");
+    },
+  });
+
+  pi.registerCommand("goal-park", {
+    description: "Park the current goal while retaining its Pi, jj, and cmux workspace",
+    handler: async (_args, ctx) => {
+      const goal = currentGoal(ctx);
+      if (!goal) {
+        ctx.ui.notify("No goal is attached to this workspace", "error");
+        return;
+      }
+      const parked = updateGoal(goal.id, (current) => withUpdate(current, { status: "parked" }));
+      if (!parked) return;
+      await showGoalStatus(cmux, parked);
+      ctx.ui.notify(`Parked goal: ${parked.name}`, "info");
+    },
+  });
+
+  pi.registerCommand("goal-done", {
+    description: "Mark the current goal complete without deleting its workspaces",
+    handler: async (_args, ctx) => {
+      const goal = currentGoal(ctx);
+      if (!goal) {
+        ctx.ui.notify("No goal is attached to this workspace", "error");
+        return;
+      }
+      const confirmed = await ctx.ui.confirm("Complete goal?", `Mark “${goal.name}” done? This does not delete its jj or cmux workspace.`);
+      if (!confirmed) return;
+      const done = updateGoal(goal.id, (current) => withUpdate(current, { status: "done" }));
+      if (!done) return;
+      await showGoalStatus(cmux, done);
+      ctx.ui.notify(`Completed goal: ${done.name}`, "info");
+    },
+  });
+
+  pi.registerCommand("goal-delete", {
+    description: "Permanently remove a completed forked goal after its cmux workspace is closed. Usage: /goal-delete [name-or-id]",
+    handler: async (args, ctx) => {
+      const current = currentGoal(ctx);
+      const completed = listGoals().filter((goal) => goal.status === "done" && goal.id !== current?.id);
+      let goal: GoalRecord | null = null;
+      const selector = args.trim();
+      if (selector) goal = findGoal(selector, completed);
+      else if (completed.length) {
+        const labels = completed.map((candidate) => `${candidate.name} (${candidate.id.slice(0, 8)})`);
+        const choice = await ctx.ui.select("Delete completed goal", labels);
+        const index = choice ? labels.indexOf(choice) : -1;
+        if (index >= 0) goal = completed[index]!;
+      }
+      if (!goal) {
+        ctx.ui.notify(selector ? `No unique completed goal matches “${selector}”` : "No completed goals are available to delete", selector ? "error" : "info");
+        return;
+      }
+      if (goal.jj.ancestry === "existing" || path.resolve(goal.jj.workspaceRoot) === path.resolve(goal.repositoryRoot)) {
+        ctx.ui.notify("Attached repository workspaces cannot be deleted by /goal-delete", "error");
+        return;
+      }
+      const workspaceRoot = path.resolve(goal.jj.workspaceRoot);
+      const managedRoot = path.resolve(goalWorkspacesRoot());
+      const relative = path.relative(managedRoot, workspaceRoot);
+      if (!relative || relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) {
+        ctx.ui.notify(`Refusing to delete a workspace outside ${managedRoot}`, "error");
+        return;
+      }
+
+      let workspaceExists = false;
+      try {
+        const metadata = fs.lstatSync(workspaceRoot);
+        if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("workspace path is not a real directory");
+        workspaceExists = true;
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") workspaceExists = false;
+        else {
+          ctx.ui.notify(`Cannot validate goal workspace: ${error instanceof Error ? error.message : String(error)}`, "error");
+          return;
+        }
+      }
+
+      if (workspaceExists) {
+        const diff = await pi.exec("jj", ["-R", workspaceRoot, "diff", "--summary", "-r", "@"], { timeout: 30_000 });
+        if (diff.code !== 0) {
+          ctx.ui.notify(commandError(diff.stderr, "Unable to verify the goal workspace"), "error");
+          return;
+        }
+        if (diff.stdout.trim()) {
+          ctx.ui.notify("Refusing to delete a goal whose jj working-copy change is not empty", "error");
+          return;
+        }
+      }
+
+      try {
+        const windows = await cmux.rpc("window.list");
+        const windowRows = Array.isArray(windows.windows) ? windows.windows : [];
+        const workspaceRows: unknown[] = [];
+        if (windowRows.length) {
+          for (const value of windowRows) {
+            if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+            const windowId = (value as Record<string, unknown>).id;
+            if (typeof windowId !== "string") continue;
+            const listed = await cmux.rpc("workspace.list", { window_id: windowId });
+            if (Array.isArray(listed.workspaces)) workspaceRows.push(...listed.workspaces);
+          }
+        } else {
+          const listed = await cmux.rpc("workspace.list");
+          if (Array.isArray(listed.workspaces)) workspaceRows.push(...listed.workspaces);
+        }
+        const stillOpen = workspaceRows.some((value) => value && typeof value === "object" && !Array.isArray(value)
+          && ((value as Record<string, unknown>).id === goal!.cmux.workspaceId
+            || (value as Record<string, unknown>).workspace_id === goal!.cmux.workspaceId));
+        if (stillOpen) {
+          ctx.ui.notify("Close the goal's cmux workspace before deleting it", "error");
+          return;
+        }
+      } catch (error) {
+        ctx.ui.notify(`Unable to verify that the cmux workspace is closed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        return;
+      }
+
+      const confirmed = await ctx.ui.confirm(
+        "Permanently delete completed goal?",
+        [
+          `Goal: ${goal.name}`,
+          `jj workspace: ${workspaceRoot}`,
+          "This forgets the jj workspace, deletes its directory, checklist, decisions, external-run bindings, and registry record. This cannot be undone.",
+        ].join("\n"),
+      );
+      if (!confirmed) return;
+
+      const latest = readGoal(goal.id);
+      if (!latest || latest.status !== "done" || path.resolve(latest.jj.workspaceRoot) !== workspaceRoot) {
+        ctx.ui.notify("Goal state changed during deletion; no resources were removed", "error");
+        return;
+      }
+
+      const listed = await pi.exec("jj", ["-R", goal.repositoryRoot, "workspace", "list", "-T", "name ++ \"\\n\""], { timeout: 30_000 });
+      if (listed.code !== 0) {
+        ctx.ui.notify(commandError(listed.stderr, "Unable to list jj workspaces"), "error");
+        return;
+      }
+      if (listed.stdout.split("\n").includes(goal.jj.workspaceName)) {
+        const forgotten = await pi.exec("jj", ["-R", goal.repositoryRoot, "workspace", "forget", goal.jj.workspaceName], { timeout: 30_000 });
+        if (forgotten.code !== 0) {
+          ctx.ui.notify(commandError(forgotten.stderr, "Unable to forget jj workspace"), "error");
+          return;
+        }
+      }
+      if (workspaceExists) fs.rmSync(workspaceRoot, { recursive: true, force: false });
+      if (!deleteDoneGoal(goal.id)) {
+        ctx.ui.notify("Workspace cleanup completed, but the goal record was no longer completed or no longer existed", "warning");
+        return;
+      }
+      ctx.ui.notify(`Deleted completed goal: ${goal.name}`, "info");
+    },
+  });
+
+  pi.registerCommand("goal-resume", {
+    description: "Switch to a registered goal. Usage: /goal-resume [name-or-id]",
+    handler: async (args, ctx) => {
+      const goals = listGoals();
+      const selected = currentGoal(ctx);
+      const eligible = goals.filter((goal) => goal.id !== selected?.id);
+      if (!eligible.length) {
+        ctx.ui.notify("No other goals are available", "info");
+        return;
+      }
+      let target: GoalRecord | null = null;
+      const selector = args.trim();
+      if (selector) target = findGoal(selector, eligible);
+      else {
+        const labels = eligible.map((goal) => `[${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`);
+        const choice = await ctx.ui.select("Resume goal", labels);
+        const index = choice ? labels.indexOf(choice) : -1;
+        if (index >= 0) target = eligible[index];
+      }
+      if (!target) {
+        if (selector) ctx.ui.notify(`No unique goal matches “${selector}”`, "error");
+        return;
+      }
+      if (target.status === "done") {
+        const reopen = await ctx.ui.confirm("Reopen completed goal?", `Mark “${target.name}” active and switch to it?`);
+        if (!reopen) return;
+      }
+
+      try {
+        await cmux.rpc("workspace.select", { workspace_id: target.cmux.workspaceId });
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        return;
+      }
+      const active = updateGoal(target.id, (goal) => withUpdate(goal, { status: "active" }));
+      if (active) await showAllGoalStatuses(cmux, ctx);
+    },
+  });
+
+  pi.registerCommand("goal-fork", {
+    description: "Create a confirmed jj + cmux + Pi goal. Usage: /goal-fork [name] [--independent|--stacked]",
+    handler: async (args, ctx) => {
+      const source = currentGoal(ctx);
+      if (!source) {
+        ctx.ui.notify("Attach the current workspace with /goal before creating another goal", "error");
+        return;
+      }
+      let parsed: ParsedForkArgs;
+      try {
+        parsed = parseForkArgs(args);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        return;
+      }
+      let name = firstString(parsed.name, 80);
+      if (!name) name = firstString(await ctx.ui.input("New goal name", "Short goal name"), 80);
+      if (!name) return;
+
+      let ancestry = parsed.ancestry;
+      if (!ancestry) {
+        const choice = await ctx.ui.select("Choose jj ancestry", [
+          "Independent — share the current change's parent(s)",
+          "Stacked — create on top of the current change",
+          "Cancel",
+        ]);
+        if (!choice || choice === "Cancel") return;
+        ancestry = choice.startsWith("Stacked") ? "stacked" : "independent";
+      }
+
+      let snapshot: JjSnapshot;
+      try {
+        snapshot = await inspectJj(pi, source.jj.workspaceRoot);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        return;
+      }
+      const id = randomUUID();
+      const slug = slugifyGoalName(name);
+      const destination = deriveWorkspaceDestination(snapshot.repositoryRoot, slug, id);
+      const workspaceName = `goal-${slug}-${id.slice(0, 8)}`.slice(0, 96);
+      const ancestryText = ancestry === "stacked"
+        ? `stacked on ${snapshot.changeId}`
+        : `independent from ${snapshot.changeId} (sharing its parent)`;
+      const confirmed = await ctx.ui.confirm(
+        "Create goal workspace?",
+        [
+          `Goal: ${name}`,
+          `Ancestry: ${ancestryText}`,
+          `jj workspace: ${destination}`,
+          "A new cmux workspace will launch one Pi surface and one Fish surface. The current goal will be parked.",
+        ].join("\n"),
+      );
+      if (!confirmed) return;
+
+      const addArgs = ["-R", snapshot.workspaceRoot, "workspace", "add", "--name", workspaceName, "--message", name];
+      if (ancestry === "stacked") addArgs.push("--revision", "@");
+      addArgs.push(destination);
+      try {
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        const added = await pi.exec("jj", addArgs, { timeout: 60_000 });
+        if (added.code !== 0) {
+          ctx.ui.notify(commandError(added.stderr, "jj workspace creation failed"), "error");
+          return;
+        }
+      } catch (error) {
+        ctx.ui.notify(`jj workspace creation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        return;
+      }
+
+      let childSnapshot: JjSnapshot;
+      try {
+        childSnapshot = await inspectJj(pi, destination);
+      } catch (error) {
+        const failedAt = new Date().toISOString();
+        writeGoal({
+          version: 1,
+          id,
+          name,
+          slug,
+          status: "error",
+          createdAt: failedAt,
+          updatedAt: failedAt,
+          repositoryRoot: snapshot.repositoryRoot,
+          jj: {
+            workspaceRoot: destination,
+            workspaceName,
+            changeId: "unknown",
+            commitId: "unknown",
+            ancestry,
+          },
+          pi: {},
+          cmux: { workspaceId: `pending-${id}` },
+          externalRuns: [],
+        });
+        ctx.ui.notify(`jj workspace was created at ${destination}, but inspection failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        return;
+      }
+      const now = new Date().toISOString();
+      let goal = writeGoal({
+        version: 1,
+        id,
+        name,
+        slug,
+        status: "creating",
+        createdAt: now,
+        updatedAt: now,
+        repositoryRoot: childSnapshot.repositoryRoot,
+        jj: { ...childSnapshot, ancestry },
+        pi: {},
+        cmux: { workspaceId: `pending-${id}` },
+        externalRuns: [],
+      });
+
+      const layout = JSON.stringify({
+        direction: "vertical",
+        split: 2 / 3,
+        children: [
+          { pane: { surfaces: [{ type: "terminal", command: `exec pi --name ${shellQuote(name)}` }] } },
+          { pane: { surfaces: [{ type: "terminal", command: "exec fish -l" }] } },
+        ],
+      });
+      let created: ReturnType<typeof workspaceResult>;
+      try {
+        const result = await cmux.rpc("workspace.create", {
+          title: name,
+          description: `Goal ${id.slice(0, 8)} · ${ancestry}`,
+          cwd: destination,
+          layout: JSON.parse(layout),
+          workspace_env: { PI_GOAL_ID: id },
+          focus: true,
+        });
+        created = workspaceResult(result);
+      } catch (error) {
+        goal = writeGoal(withUpdate(goal, { status: "error" }));
+        ctx.ui.notify(
+          `jj workspace created at ${destination}, but cmux launch failed: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+        return;
+      }
+
+      goal = writeGoal(withUpdate(goal, {
+        status: "active",
+        cmux: { workspaceId: created.workspaceId, surfaceId: created.surfaceId },
+      }));
+      await showAllGoalStatuses(cmux, ctx);
+      ctx.ui.notify(`Created goal “${name}” at ${destination}`, "info");
+    },
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    const goal = currentGoal(ctx);
+    if (!goal) return;
+    const sessionId = currentSessionId(ctx);
+    const surfaceId = firstString(process.env.CMUX_SURFACE_ID, 128);
+    const workspaceId = firstString(process.env.CMUX_WORKSPACE_ID, 128);
+    const updated = updateGoal(goal.id, (current) => withUpdate(current, {
+      pi: { sessionId, cwd: ctx.cwd },
+      cmux: {
+        workspaceId: workspaceId || current.cmux.workspaceId,
+        ...(surfaceId ? { surfaceId } : current.cmux.surfaceId ? { surfaceId: current.cmux.surfaceId } : {}),
+      },
+    }));
+    if (updated) await showGoalStatus(cmux, await refreshGoalJj(pi, updated));
+  });
+}
+
+export {
+  canonicalRepositoryRoot,
+  parseForkArgs,
+  parseGoalArgs,
+  tokenize,
+};

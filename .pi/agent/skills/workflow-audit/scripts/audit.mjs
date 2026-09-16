@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 
 const SCHEMA_VERSION = 1;
 const DEFAULT_DAYS = 30;
@@ -585,31 +586,91 @@ function commandOutput(executable, args) {
   }
 }
 
-function inspectWorkflowEvents(cutoff) {
-  const root = process.env.PI_WORKFLOW_EVENT_STATE_DIR
-    ? path.resolve(process.env.PI_WORKFLOW_EVENT_STATE_DIR)
-    : path.join(os.homedir(), ".local/state/pi-workflow");
-  const directory = path.join(root, "events");
-  if (!fs.existsSync(directory)) return { available: false, workspaceJournals: 0, recentEvents: 0, types: {} };
-  const files = fs.readdirSync(directory, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"));
-  const types = {};
-  let recentEvents = 0;
-  let malformedLines = 0;
-  for (const entry of files) {
-    for (const line of fs.readFileSync(path.join(directory, entry.name), "utf8").split("\n")) {
-      if (!line) continue;
-      const event = parseJson(line);
-      if (!event || event.version !== 1 || typeof event.type !== "string" || typeof event.timestamp !== "string") {
-        malformedLines += 1;
-        continue;
-      }
-      if (new Date(event.timestamp) < cutoff) continue;
-      recentEvents += 1;
-      increment(types, event.type);
+function workflowDatabasePath() {
+  const root = process.env.PI_WORKFLOW_STATE_DIR
+    ? path.resolve(process.env.PI_WORKFLOW_STATE_DIR)
+    : process.env.PI_WORKFLOW_EVENT_STATE_DIR
+      ? path.resolve(process.env.PI_WORKFLOW_EVENT_STATE_DIR)
+      : path.join(os.homedir(), ".local/state/pi-workflow");
+  return path.join(root, "workflow.db");
+}
+
+function inspectGoals() {
+  const emptyProgress = { goalsWithProgress: 0, blockedGoals: 0, tasks: 0, taskStates: {}, decisions: 0 };
+  const database = workflowDatabasePath();
+  if (!fs.existsSync(database)) return { available: false, total: 0, statuses: {}, progress: emptyProgress };
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT status, COUNT(*) AS count FROM goals GROUP BY status").all();
+    const statuses = {};
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count || 0);
+      statuses[String(row.status)] = count;
+      total += count;
     }
+    let progress = emptyProgress;
+    const progressTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'goal_progress'").get();
+    if (progressTable) {
+      const summary = db.prepare(`
+        SELECT COUNT(*) AS goals_with_progress,
+               SUM(CASE WHEN blocker IS NOT NULL AND blocker != '' THEN 1 ELSE 0 END) AS blocked_goals
+        FROM goal_progress
+      `).get();
+      const taskRows = db.prepare("SELECT state, COUNT(*) AS count FROM goal_tasks GROUP BY state").all();
+      const taskStates = {};
+      let tasks = 0;
+      for (const row of taskRows) {
+        const count = Number(row.count || 0);
+        taskStates[String(row.state)] = count;
+        tasks += count;
+      }
+      progress = {
+        goalsWithProgress: Number(summary?.goals_with_progress || 0),
+        blockedGoals: Number(summary?.blocked_goals || 0),
+        tasks,
+        taskStates,
+        decisions: Number(db.prepare("SELECT COUNT(*) AS count FROM goal_decisions").get()?.count || 0),
+      };
+    }
+    return { available: true, total, malformed: 0, statuses, progress };
+  } catch {
+    return { available: false, total: 0, malformed: 1, statuses: {}, progress: emptyProgress };
+  } finally {
+    db.close();
   }
-  return { available: true, workspaceJournals: files.length, recentEvents, malformedLines, types };
+}
+
+function inspectWorkflowEvents(cutoff) {
+  const database = workflowDatabasePath();
+  if (!fs.existsSync(database)) return { available: false, workspaceJournals: 0, recentEvents: 0, types: {} };
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT type, COUNT(*) AS count
+      FROM workflow_events
+      WHERE timestamp >= ?
+      GROUP BY type
+    `).all(cutoff.toISOString());
+    const workspace = db.prepare(`
+      SELECT COUNT(DISTINCT workspace_id) AS count, COUNT(*) AS total
+      FROM workflow_events
+      WHERE timestamp >= ?
+    `).get(cutoff.toISOString());
+    const types = {};
+    for (const row of rows) types[String(row.type)] = Number(row.count || 0);
+    return {
+      available: true,
+      workspaceJournals: Number(workspace?.count || 0),
+      recentEvents: Number(workspace?.total || 0),
+      malformedLines: 0,
+      types,
+    };
+  } catch {
+    return { available: false, workspaceJournals: 0, recentEvents: 0, malformedLines: 1, types: {} };
+  } finally {
+    db.close();
+  }
 }
 
 function inspectCmux() {
@@ -667,6 +728,12 @@ function scalarMetrics(audit) {
     completionMessages: stats.completionMessages,
     namedSessionRate: Number((audit.sessions.namedFiles / Math.max(1, audit.sessions.files)).toFixed(3)),
     terminalWorkflowEvents: audit.workflowEvents.recentEvents,
+    registeredGoals: audit.goals.total,
+    parkedGoals: audit.goals.statuses.parked || 0,
+    goalsWithProgress: audit.goals.progress?.goalsWithProgress || 0,
+    openGoalTasks: (audit.goals.progress?.taskStates?.pending || 0) + (audit.goals.progress?.taskStates?.in_progress || 0),
+    completedGoalTasks: audit.goals.progress?.taskStates?.completed || 0,
+    blockedGoals: audit.goals.progress?.blockedGoals || 0,
   };
 }
 
@@ -809,7 +876,9 @@ function renderReport(audit) {
   lines.push(`- This audit ran inside cmux: ${audit.cmux.currentProcessInsideCmux ? "yes" : "no"}.`);
   lines.push(`- Pi hook installed: ${audit.cmux.piHookInstalled ? "yes" : "no"}.`);
   lines.push(`- Tracked Pi sessions: ${audit.cmux.trackedPiSessions}.`);
-  lines.push(`- Sanitized sibling-terminal events: ${audit.workflowEvents.recentEvents} across ${audit.workflowEvents.workspaceJournals} workspace journals.`);
+  lines.push(`- Registered goals: ${audit.goals.total} (${audit.goals.statuses.active || 0} active, ${audit.goals.statuses.parked || 0} parked, ${audit.goals.statuses.done || 0} done, ${audit.goals.statuses.error || 0} errored).`);
+  lines.push(`- Durable progress: ${audit.goals.progress?.goalsWithProgress || 0} goals, ${audit.goals.progress?.tasks || 0} bounded tasks (${audit.goals.progress?.taskStates?.completed || 0} completed, ${(audit.goals.progress?.taskStates?.pending || 0) + (audit.goals.progress?.taskStates?.in_progress || 0)} open), ${audit.goals.progress?.blockedGoals || 0} blocked, and ${audit.goals.progress?.decisions || 0} retained decisions.`);
+  lines.push(`- Sanitized sibling-terminal events: ${audit.workflowEvents.recentEvents} across ${audit.workflowEvents.workspaceJournals} cmux workspaces.`);
   if (audit.workflowEvents.recentEvents > 0) {
     lines.push("");
     lines.push(markdownTable(topEntries(audit.workflowEvents.types), [
@@ -851,6 +920,7 @@ async function main() {
   const sessions = await inspectSessionFiles(options, cutoff);
   const fish = options.includeFish ? inspectFish(options.fishHistory, cutoff) : { available: false, disabled: true };
   const cmux = inspectCmux();
+  const goals = inspectGoals();
   const workflowEvents = inspectWorkflowEvents(cutoff);
 
   const audit = {
@@ -865,6 +935,7 @@ async function main() {
     sessions,
     fish,
     cmux,
+    goals,
     workflowEvents,
   };
   audit.metrics = scalarMetrics(audit);

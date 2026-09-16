@@ -23,12 +23,15 @@ Set these before starting Pi:
 - `PI_BASH_PROMOTE_SECONDS`: automatic promotion delay; default `30`.
 - `PI_BASH_LOG_SEGMENT_BYTES`: bytes per rolling log segment; default `5242880`. Two segments are retained.
 - `PI_BASH_STOP_GRACE_MS`: delay between `SIGTERM` and `SIGKILL`; default `5000`.
+- `PI_BACKGROUND_NOTIFICATION_TTL_SECONDS`: lifetime of model-visible completion notices; default `900` (15 minutes).
 
 Per call, `promoteAfter: 0` disables automatic promotion. `notify` controls agent signaling:
 
-- `ui` (default): show only a TUI completion notification. Failures are also queued for the next agent turn.
+- `ui` (default): show only a TUI completion notification, including for failures.
 - `next-turn`: queue success or failure details and trailing output for the next user-driven turn.
 - `wake`: queue completion as a follow-up and trigger an agent turn.
+
+Model-visible completion notices expire after 15 minutes by default, are deduplicated by job, and are removed from subsequent model context once `bg_status`, `bg_logs`, `bg_watch`, `bg_stop`, or `/jobs` explicitly observes that job. UI-only notifications never enter model context.
 
 Call `bg_watch` once, after other useful work is exhausted, to wait for completion. Omit `timeout` for an indefinite wait; live output is shown through tool updates without returning control to the model. Pass a prior cursor only when resuming after an explicitly bounded watch. Watch cancellation and timeout never stop the underlying job. Legacy `until` and `settleMs` arguments are ignored for compatibility.
 

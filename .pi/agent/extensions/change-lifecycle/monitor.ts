@@ -20,6 +20,7 @@ import { inferServicesFromFiles, scanMonitoringConfig, buildMonitoringBrief } fr
 import { assessFlakiness } from "./flaky.js";
 import { analyzeFailure, checkO11yHealth, type SubagentProgress } from "./analyzer.js";
 import { renderMonitorWidgetMinimized, renderMonitorWidgetExpanded, renderStatusLine } from "./renderer.js";
+import { openWorkflowDatabase, routeExternalRunTransition } from "../../lib/workflow-store.mjs";
 import type {
 	ExecFn,
 	MonitorConfig,
@@ -44,6 +45,19 @@ function formatChecksSummary(o11y: { checksPerformed?: Array<{ check: string; st
 	if (checks.length === 0) return "No checks were performed.";
 
 	return checks.map((c) => `• ${c.detail}`).join("\n");
+}
+
+export function externalRunStatus(run: RunInfo): string {
+	if (run.status !== "completed") return run.status === "queued" ? "queued" : "running";
+	switch (run.conclusion) {
+		case "success": return "passed";
+		case "failure": return "failed";
+		case "cancelled": return "cancelled";
+		case "timed_out": return "timed-out";
+		case "action_required": return "needs-attention";
+		case "skipped": return "skipped";
+		default: return "completed";
+	}
 }
 
 function makeExec(pi: ExtensionAPI): ExecFn {
@@ -216,6 +230,30 @@ export class ChangeMonitor {
 		}
 	}
 
+	private routeBuildkiteRuns(runs: RunInfo[]): void {
+		if (!runs.length) return;
+		let database;
+		try {
+			database = openWorkflowDatabase();
+			for (const run of runs) {
+				routeExternalRunTransition(database, {
+					provider: "buildkite",
+					runId: String(run.id),
+					status: externalRunStatus(run),
+					url: run.url,
+					goalId: process.env.PI_GOAL_ID,
+					workspaceId: process.env.CMUX_WORKSPACE_ID,
+					sessionId: this.ctx.sessionManager.getSessionId(),
+					sourceSurfaceId: process.env.CMUX_SURFACE_ID,
+				});
+			}
+		} catch (error) {
+			console.error("[change-lifecycle] external-run routing error:", error);
+		} finally {
+			database?.close();
+		}
+	}
+
 	private async poll(): Promise<void> {
 		if (this.abortController.signal.aborted || this.pollInFlight) return;
 		this.pollInFlight = true;
@@ -280,6 +318,7 @@ export class ChangeMonitor {
 					// Keep placeholders while Buildkite creates builds for a newly pushed SHA.
 					if (runs.length > 0) {
 						this.state.runs = runs;
+						this.routeBuildkiteRuns(runs);
 						this.updateUI();
 
 						if (allRunsComplete(runs)) {
@@ -291,6 +330,7 @@ export class ChangeMonitor {
 				if (mergeSha) {
 					const runs = await getBuildkiteBuilds(makeExec(this.pi), mergeSha);
 					this.state.runs = runs;
+					this.routeBuildkiteRuns(runs);
 					this.updateUI();
 
 					if (allRunsComplete(runs) && runs.length > 0) {

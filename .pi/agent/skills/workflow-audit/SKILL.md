@@ -61,9 +61,9 @@ jj workspace         = working directory for that goal
 cmux surfaces        = Pi and Fish
 ```
 
-Check whether goal switching preserves separate Pi sessions and jj workspaces. Prefer native cmux workspace, split, sidebar, status, progress, and notification UI over in-terminal multiplexer bars.
+Check whether goal switching preserves separate Pi sessions and jj workspaces. When the goal registry is present, use aggregate status counts to assess active, parked, completed, and errored goals without reporting goal names or paths. Prefer native cmux workspace, split, sidebar, status, progress, and notification UI over in-terminal multiplexer bars.
 
-cmux does not automatically make Pi aware of actions in a sibling Fish surface. Recommend or assess a sanitized semantic event bridge rather than screen scraping. Relevant events include:
+Assess the sanitized semantic event bridge between sibling Fish and Pi surfaces rather than recommending screen scraping. Relevant events include:
 
 - PR created, updated, or merged by `jpr`/`jmrg`.
 - Current jj change switched.
