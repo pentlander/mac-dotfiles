@@ -1,0 +1,12 @@
+{
+  "name": "pi-workflow-events",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test-events.mjs test-fish.mjs"
+  }
+}

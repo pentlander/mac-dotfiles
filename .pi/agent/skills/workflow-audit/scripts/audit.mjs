@@ -585,6 +585,33 @@ function commandOutput(executable, args) {
   }
 }
 
+function inspectWorkflowEvents(cutoff) {
+  const root = process.env.PI_WORKFLOW_EVENT_STATE_DIR
+    ? path.resolve(process.env.PI_WORKFLOW_EVENT_STATE_DIR)
+    : path.join(os.homedir(), ".local/state/pi-workflow");
+  const directory = path.join(root, "events");
+  if (!fs.existsSync(directory)) return { available: false, workspaceJournals: 0, recentEvents: 0, types: {} };
+  const files = fs.readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"));
+  const types = {};
+  let recentEvents = 0;
+  let malformedLines = 0;
+  for (const entry of files) {
+    for (const line of fs.readFileSync(path.join(directory, entry.name), "utf8").split("\n")) {
+      if (!line) continue;
+      const event = parseJson(line);
+      if (!event || event.version !== 1 || typeof event.type !== "string" || typeof event.timestamp !== "string") {
+        malformedLines += 1;
+        continue;
+      }
+      if (new Date(event.timestamp) < cutoff) continue;
+      recentEvents += 1;
+      increment(types, event.type);
+    }
+  }
+  return { available: true, workspaceJournals: files.length, recentEvents, malformedLines, types };
+}
+
 function inspectCmux() {
   const candidates = [
     commandOutput("/usr/bin/which", ["cmux"]),
@@ -639,6 +666,7 @@ function scalarMetrics(audit) {
     backgroundPollsPerUserMessage: Number((stats.backgroundPollingCalls / users).toFixed(3)),
     completionMessages: stats.completionMessages,
     namedSessionRate: Number((audit.sessions.namedFiles / Math.max(1, audit.sessions.files)).toFixed(3)),
+    terminalWorkflowEvents: audit.workflowEvents.recentEvents,
   };
 }
 
@@ -781,6 +809,14 @@ function renderReport(audit) {
   lines.push(`- This audit ran inside cmux: ${audit.cmux.currentProcessInsideCmux ? "yes" : "no"}.`);
   lines.push(`- Pi hook installed: ${audit.cmux.piHookInstalled ? "yes" : "no"}.`);
   lines.push(`- Tracked Pi sessions: ${audit.cmux.trackedPiSessions}.`);
+  lines.push(`- Sanitized sibling-terminal events: ${audit.workflowEvents.recentEvents} across ${audit.workflowEvents.workspaceJournals} workspace journals.`);
+  if (audit.workflowEvents.recentEvents > 0) {
+    lines.push("");
+    lines.push(markdownTable(topEntries(audit.workflowEvents.types), [
+      { label: "Workflow event", value: (row) => row.name },
+      { label: "Count", value: (row) => row.value },
+    ]));
+  }
   lines.push("");
   lines.push(`## Privacy and interpretation notes`);
   lines.push("");
@@ -815,6 +851,7 @@ async function main() {
   const sessions = await inspectSessionFiles(options, cutoff);
   const fish = options.includeFish ? inspectFish(options.fishHistory, cutoff) : { available: false, disabled: true };
   const cmux = inspectCmux();
+  const workflowEvents = inspectWorkflowEvents(cutoff);
 
   const audit = {
     schemaVersion: SCHEMA_VERSION,
@@ -828,6 +865,7 @@ async function main() {
     sessions,
     fish,
     cmux,
+    workflowEvents,
   };
   audit.metrics = scalarMetrics(audit);
   audit.comparison = compareMetrics({ ...audit.metrics, windowDays: options.days }, previous);
