@@ -62,6 +62,10 @@ fi
 
 # ── pi extensions ───────────────────────────────────────────────────────────
 section "pi extensions"
+if command -v cmux &>/dev/null; then
+    echo "Installing cmux's generated Pi session bridge…"
+    cmux hooks pi install --yes
+fi
 for ext_dir in "$HOME"/.pi/agent/extensions/*/; do
     if [ -f "$ext_dir/package.json" ]; then
         echo "Installing deps for $(basename "$ext_dir")…"
@@ -71,7 +75,7 @@ done
 
 # ── Done ────────────────────────────────────────────────────────────────────
 section "Done!"
-echo "All set. Open a new terminal (Ghostty) to start using fish via Ghostty's config."
+echo "All set. Open cmux (or Ghostty) to start using fish with the shared Ghostty config."
 echo ""
 echo "Remaining manual steps:"
 echo "  • Run 'pi' and authenticate with your provider"

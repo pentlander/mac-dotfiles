@@ -3,4 +3,6 @@
 .pi/agent/auth.json
 .pi/agent/bin/
 .pi/agent/extensions/*/node_modules/
+.pi/agent/extensions/.cmux-session.lock
+.pi/agent/extensions/cmux-session.ts
 .code-search-cache/
