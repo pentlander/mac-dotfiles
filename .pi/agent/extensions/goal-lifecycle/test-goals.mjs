@@ -19,6 +19,9 @@ const extension = await jiti.import("./index.ts", { default: true });
 const helpers = await jiti.import("./index.ts");
 const registry = await jiti.import("./registry.ts");
 const progressHelpers = await jiti.import("./progress.ts");
+const planHelpers = await jiti.import("./plans.ts");
+const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
+const planMode = await jiti.import("../plan-mode/index.ts", { default: true });
 const cmuxHelpers = await jiti.import("../../lib/cmux-rpc.ts");
 
 function fixture(options = {}) {
@@ -49,10 +52,21 @@ function fixture(options = {}) {
   const confirms = [];
   const selections = [];
   const inputs = [];
+  let activeTools = ["read", "bash", "write", "edit", "goal_plan", "goal_progress"];
   const pi = {
     registerCommand(name, definition) { commands.set(name, definition); },
     registerTool(definition) { tools.set(definition.name, definition); },
-    on(name, handler) { events.set(name, handler); },
+    registerFlag() {}, registerShortcut() {}, getFlag() { return false; },
+    getAllTools() { return activeTools.map((name) => ({ name })); },
+    getActiveTools() { return activeTools; },
+    setActiveTools(names) { activeTools = names; },
+    on(name, handler) {
+      const previous = events.get(name);
+      events.set(name, async (event, ctx) => {
+        const first = await previous?.(event, ctx);
+        return await handler({ ...event, ...first }, ctx) ?? first;
+      });
+    },
     async exec(command, args) {
       calls.push({ command, args: [...args] });
       if (command === "jj") {
@@ -109,10 +123,16 @@ function fixture(options = {}) {
     cwd: repository,
     sessionManager: {
       getSessionId: () => "session-test",
+      getLeafId: () => "assistant-entry",
+      getBranch: () => [
+        { id: "approval-entry", type: "message", message: { role: "user", content: "The plan looks good" } },
+        { id: "assistant-entry", type: "message", message: { role: "assistant", content: [] } },
+      ],
       getEntries: () => [],
     },
     ui: {
       notify(message, level) { notifications.push({ message, level }); },
+      setStatus() {},
       async confirm(...args) { return confirms.length ? confirms.shift() : false; },
       async select(...args) { return selections.shift(); },
       async input(...args) { return inputs.shift(); },
@@ -121,6 +141,7 @@ function fixture(options = {}) {
   return {
     root,
     repository,
+    pi,
     commands,
     tools,
     events,
@@ -479,7 +500,9 @@ test("durable goal progress tracks done, current, next, blockers, and decisions"
 
     const prompt = await app.events.get("before_agent_start")({ systemPrompt: "base" }, app.ctx);
     assert.match(prompt.systemPrompt, /Durable goal progress/);
-    assert.match(prompt.systemPrompt, /SQLite is the canonical source of truth/);
+    assert.match(prompt.systemPrompt, /goal-working-state/);
+    const context = await app.events.get("context")({ messages: [] }, app.ctx);
+    assert.match(context.messages[0].content, /SQLite is the canonical source of truth/);
 
     await app.commands.get("goal-plan").handler("", app.ctx);
     assert.match(app.notifications.at(-1).message, /Objective: Ship durable goal tracking/);
@@ -514,6 +537,268 @@ test("cmux todo projection preserves todos not owned by the goal", async () => {
     app.restore();
     fs.rmSync(app.root, { recursive: true, force: true });
   }
+});
+
+const planSource = { sessionId: "session-test", entryId: "assistant-entry" };
+const planInput = {
+  title: "Reliable long-running work", summary: "Persist the approach and retrieve older details on demand",
+  constraints: "No manual handoff", acceptance: "Unfinished phases survive compaction",
+};
+function draftPlan(goalId) {
+  return planHelpers.createGoalPlan(goalId, planInput, [
+    { title: "Durable plans", acceptance: "Migration and restoration pass" },
+    { title: "Local recovery", acceptance: "Older facts are retrievable", dependencies: ["1"] },
+    { title: "Automatic compaction", acceptance: "Brief stays bounded", dependencies: ["2"] },
+  ], planSource);
+}
+function changePlan(plan, change, reason = "Recorded visible progress") {
+  return planHelpers.changeGoalPlan(plan.goalId, plan.id, plan.revision, change, planSource, reason);
+}
+async function planTool(app, params) {
+  return app.tools.get("goal_plan").execute("plan-call", params, undefined, undefined, app.ctx);
+}
+
+test("v4 migration preserves existing task IDs and is repeatable", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const task = progressHelpers.addGoalTask(goal.id, "Original user task", "user").tasks[0];
+    let db = openWorkflowDatabase();
+    db.exec(`DROP TABLE goal_task_phases; DROP TABLE goal_plan_revisions; DROP TABLE goal_plan_phases;
+      DROP TABLE goal_plans; DELETE FROM schema_migrations WHERE version = 4`);
+    db.close();
+    for (let i = 0; i < 2; i++) {
+      db = openWorkflowDatabase();
+      assert.equal(db.prepare("SELECT count(*) AS n FROM schema_migrations WHERE version = 4").get().n, 1);
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+      db.close();
+    }
+    assert.deepEqual(progressHelpers.readGoalProgress(goal.id).tasks[0], task);
+    assert.deepEqual(planHelpers.readGoalPlans(goal.id), []);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan tool validates approval provenance and rejects stale revisions", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const created = await planTool(app, { action: "create", content: planInput, phases: [
+      { title: "Plans", acceptance: "Persist and restore" },
+    ] });
+    let plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.state, "draft");
+    assert.equal(created.details.revision, 1);
+    for (const approvalEntryId of [undefined, "assistant-entry", "missing"]) {
+      await assert.rejects(planTool(app, { action: "set_state", plan: plan.id, expectedRevision: 1,
+        state: "active", approvalEntryId, reason: "Approved" }), /Approval must reference a user message/);
+    }
+    await planTool(app, { action: "set_state", plan: plan.id, expectedRevision: 1, state: "active",
+      approvalEntryId: "latest", reason: "User accepted this approach" });
+    plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.approval.entryId, "approval-entry");
+    assert.equal(plan.state, "active");
+    await assert.rejects(planTool(app, { action: "update", plan: plan.id, expectedRevision: 1,
+      content: { approach: "Stale" }, reason: "Stale edit" }), /revision conflict/);
+    await planTool(app, { action: "update", plan: plan.id, expectedRevision: 2,
+      content: { approach: "Revised approach for review" }, reason: "Scope changed" });
+    plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.state, "draft");
+    assert.equal(plan.approval, undefined);
+    const history = await planTool(app, { action: "revisions", plan: plan.id, revision: 2 });
+    assert.match(history.content[0].text, /Approval source: session-test\/approval-entry/);
+    assert.match((await planTool(app, { action: "list" })).content[0].text, /draft/);
+    await app.commands.get("goal-plan").handler(plan.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /Revised approach for review/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("phase links are transactional and completion does not hide future scope", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    assert.throws(() => progressHelpers.addGoalTask(goal.id, "Must roll back", "agent", plan.phases[0].id, 999), /revision conflict/);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 0);
+    let progress = progressHelpers.addGoalTask(goal.id, "Schema migration", "user", plan.phases[0].id, plan.revision);
+    const taskId = progress.tasks[0].id;
+    assert.equal(progress.tasks[0].phaseTitle, "Durable plans");
+    assert.throws(() => changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Passed" } }), /Complete linked tasks/);
+    progress = progressHelpers.updateGoalTask(goal.id, taskId, "completed");
+    assert.equal(progress.tasks[0].id, taskId);
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].phases[0].state, "pending");
+    assert.throws(() => changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "completed" } }), /evidence/);
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Migration tests passed" } });
+    assert.throws(() => progressHelpers.updateGoalTask(goal.id, taskId, "pending"), /Reopen/);
+    assert.throws(() => changePlan(plan, { action: "set_state", state: "completed" }), /Every phase/);
+    const context = await app.events.get("context")({ messages: [{ role: "user", content: "Continue", timestamp: 1 }] }, app.ctx);
+    assert.match(context.messages.at(-1).content, /Local recovery/);
+    assert.match(context.messages.at(-1).content, /Automatic compaction/);
+    assert.match(context.messages.at(-1).content, /1\/1 completed/);
+    const next = await app.events.get("context")({ messages: context.messages }, app.ctx);
+    assert.equal(next.messages.filter((message) => message.customType === "goal-working-state").length, 1);
+    assert.deepEqual(context.messages[0], next.messages[0]);
+    plan = changePlan(plan, { action: "update_phase", phase: "2", phaseData: { state: "in_progress" } });
+    const refreshed = await app.events.get("context")({ messages: next.messages }, app.ctx);
+    assert.match(refreshed.messages.at(-1).content, /\[in_progress\] Local recovery/);
+    assert.equal(app.ctx.sessionManager.getEntries().length, 0, "working state is not appended to session storage");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan dependencies, single active plan, and explicit deferral are enforced", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    assert.throws(() => changePlan(plan, { action: "update_phase", phase: "1", phaseData: { dependencies: ["3"] } }), /cycle/);
+    assert.throws(() => changePlan(plan, { action: "update_phase", phase: "2", phaseData: { state: "in_progress" } }), /dependencies first/);
+    plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
+    let other = draftPlan(goal.id);
+    assert.throws(() => changePlan(other, { action: "set_state", state: "active", approval: plan.approval }), /Defer or supersede/);
+    assert.equal(planHelpers.readGoalPlans(goal.id).filter((item) => item.state === "active").length, 1);
+    plan = changePlan(plan, { action: "set_state", state: "deferred" }, "Prioritize the new approach");
+    other = changePlan(other, { action: "set_state", state: "active", approval: plan.approval });
+    assert.equal(other.state, "active");
+    const brief = planHelpers.formatPlanBrief(planHelpers.readGoalPlans(goal.id));
+    assert.match(brief, /deferred/);
+    assert.equal((brief.match(/Automatic compaction/g) ?? []).length, 2);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("task reassignment checks goal ownership and plan revisions", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const task = progressHelpers.addGoalTask(goal.id, "Standalone task", "user").tasks[0];
+    progressHelpers.assignGoalTaskPhase(goal.id, task.id, plan.phases[0].id, 1);
+    plan = changePlan(plan, { action: "update", content: { risks: "New risk" } });
+    assert.throws(() => progressHelpers.assignGoalTaskPhase(goal.id, task.id, "", 1), /revision conflict/);
+    assert.throws(() => progressHelpers.assignGoalTaskPhase("another-goal", task.id, plan.phases[0].id, 2), /No unique goal task/);
+    const db = openWorkflowDatabase();
+    try {
+      assert.throws(() => db.prepare("UPDATE goal_task_phases SET goal_id = 'another-goal' WHERE task_id = ?").run(task.id), /FOREIGN KEY/);
+    } finally { db.close(); }
+    const unlinked = progressHelpers.assignGoalTaskPhase(goal.id, task.id, "", plan.revision);
+    assert.equal(unlinked.tasks[0].phaseId, undefined);
+    assert.equal(unlinked.tasks[0].id, task.id);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan revision snapshots are bounded and goal deletion cascades", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const phaseId = plan.phases[0].id;
+    for (let i = 0; i < 24; i++) plan = changePlan(plan, { action: "update", content: { risks: `Known risk ${i}` } });
+    assert.equal(plan.phases[0].id, phaseId);
+    const db = openWorkflowDatabase();
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS n FROM goal_plan_revisions WHERE plan_id = ?").get(plan.id).n, 20);
+      assert.equal(db.prepare("SELECT min(revision) AS r FROM goal_plan_revisions WHERE plan_id = ?").get(plan.id).r, 6);
+    } finally { db.close(); }
+    await assert.rejects(planTool(app, { action: "revisions", revision: 1, plan: plan.id }), /not retained/);
+    registry.updateGoal(goal.id, (item) => ({ ...item, status: "done" }));
+    assert.equal(registry.deleteDoneGoal(goal.id), true);
+    assert.deepEqual(planHelpers.readGoalPlans(goal.id), []);
+    const after = openWorkflowDatabase();
+    try {
+      assert.equal(after.prepare("SELECT count(*) AS n FROM goal_plan_revisions").get().n, 0);
+      assert.deepEqual(after.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { after.close(); }
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan bounds retain all unfinished phase names within a 16KiB brief", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    for (let i = 0; i < 5; i++) {
+      planHelpers.createGoalPlan(goal.id, { ...planInput, title: "t".repeat(160), constraints: "c".repeat(2400), acceptance: "a".repeat(3000) },
+        Array.from({ length: 12 }, (_, j) => ({ title: `${i}-${j}-` + "p".repeat(90), acceptance: "x".repeat(800) })), planSource);
+    }
+    const brief = planHelpers.formatPlanBrief(planHelpers.readGoalPlans(goal.id));
+    assert.ok(Buffer.byteLength(brief) < 16384);
+    assert.equal((brief.match(/\[pending\]/g) ?? []).length, 60);
+    assert.throws(() => draftPlan(goal.id), /At most 5 plans/);
+    const plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.throws(() => changePlan(plan, { action: "add_phase", phaseData: { title: "Too many", acceptance: "No" } }), /At most 12/);
+    assert.throws(() => changePlan(plan, { action: "update", content: { details: "x".repeat(24001) } }), /24000/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan mode uses durable plan bookkeeping without temporary Markdown authority", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    draftPlan(goal.id);
+    const originalTools = app.pi.getActiveTools();
+    planMode(app.pi);
+    await app.commands.get("plan").handler("", app.ctx);
+    assert.ok(app.pi.getActiveTools().includes("goal_plan"));
+    const prompt = await app.events.get("before_agent_start")({ systemPrompt: "base" }, app.ctx);
+    assert.match(prompt.systemPrompt, /SQLite plan/);
+    assert.doesNotMatch(prompt.systemPrompt, /pi-plans-/);
+    assert.equal(prompt.message, undefined);
+    assert.equal((await app.events.get("tool_call")({ toolName: "write", input: { path: "code.ts" } }, app.ctx)).block, true);
+    assert.equal(await app.events.get("tool_call")({ toolName: "goal_plan", input: { action: "create" } }, app.ctx), undefined);
+    const context = await app.events.get("context")({ messages: [] }, app.ctx);
+    assert.match(context.messages.at(-1).content, /Durable plans/);
+    await app.commands.get("plan").handler("", app.ctx);
+    assert.deepEqual(app.pi.getActiveTools(), originalTools);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("new extension instances restore plans on reload/resume and after compaction", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    for (let i = 1; i <= 3; i++) {
+      plan = changePlan(plan, { action: "update_phase", phase: String(i), phaseData: { state: "completed", note: "Acceptance fixture passed" } });
+    }
+    assert.equal(plan.state, "draft", "finishing phases does not complete the plan");
+    plan = changePlan(plan, { action: "set_state", state: "completed" }, "All acceptance fixtures passed");
+    assert.equal(registry.readGoal(goal.id).status, "active", "plan completion is not goal completion");
+    const nextPlan = draftPlan(goal.id);
+    for (const reason of ["reload", "resume"]) {
+      app.events.clear(); app.tools.clear(); app.commands.clear();
+      extension(app.pi, { cmux: { rpc: async () => ({}), command: async () => "OK" } });
+      await app.events.get("session_start")({ reason }, app.ctx);
+      const messages = [{ role: "compactionSummary", summary: "Old brief", tokensBefore: 200000, timestamp: 1 }];
+      const context = await app.events.get("context")({ messages }, app.ctx);
+      assert.match(context.messages.at(-1).content, /Local recovery/);
+      assert.match(context.messages.at(-1).content, /Automatic compaction/);
+      assert.equal(planHelpers.readGoalPlans(goal.id).find((item) => item.id === nextPlan.id).phases[0].id, nextPlan.phases[0].id);
+      assert.deepEqual(messages, [context.messages[0]], "stored compaction message is unchanged");
+    }
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("cmux projection keeps unrelated todos and saves plans when projection fails", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    const task = progressHelpers.addGoalTask(goal.id, "Current task", "agent", plan.phases[0].id, 1).tasks[0];
+    const unrelated = Array.from({ length: 49 }, (_, i) => ({ id: `user-${i}`, text: `Reminder ${i}`, state: "pending", origin: "user" }));
+    await progressHelpers.syncGoalProgressToCmux({
+      rpc: async (method, params) => {
+        if (method === "workspace.todo.list") return { items: unrelated };
+        assert.equal(params.items.length, 50);
+        assert.deepEqual(params.items.slice(0, 49), unrelated);
+        assert.match(params.items[49].text, /Phase \[pending\]: Durable plans/);
+        return {};
+      }, command: async () => "OK",
+    }, goal);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks[0].id, task.id);
+    app.events.clear(); app.tools.clear(); app.commands.clear();
+    extension(app.pi, { cmux: { rpc: async () => { throw new Error("offline"); }, command: async () => "OK" } });
+    const result = await planTool(app, { action: "update", plan: plan.id, expectedRevision: 1, content: { risks: "Known issue" }, reason: "Documented risk" });
+    assert.match(result.content[0].text, /cmux todo sync failed: offline/);
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].revision, 2);
+    await assert.rejects(app.tools.get("goal_progress").execute("x", { action: "link_task", task: task.id, phaseId: plan.phases[0].id, planRevision: 1 }, undefined, undefined, app.ctx), /revision conflict/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
 test("argument parsing keeps names semantic and rejects conflicting ancestry", () => {

@@ -1,6 +1,6 @@
 # Plan Mode Extension
 
-Read-only exploration mode. When enabled, all writes are blocked except `.md` files.
+Exploration mode. Code writes are blocked; `.md` writes and durable plan bookkeeping are allowed.
 
 ## Usage
 
@@ -16,8 +16,11 @@ Read-only exploration mode. When enabled, all writes are blocked except `.md` fi
 **Allowed:**
 - `write` / `edit` to any `.md` file
 - Read-only bash commands (cat, grep, git log, etc.)
-- All read-only tools (read, find, ls, code_nav, etc.)
+- Available read-only tools (read, code_nav, semantic_search, etc.)
+- `goal_plan` for durable plan bookkeeping (not permission to implement the plan)
 
-## Plan directory
+## Plan storage
 
-Plans are written to `plans/` if it exists in the working directory, otherwise to a temp directory. The agent is told which directory to use.
+For an attached goal, plans are maintained through `goal_plan` in the shared workflow SQLite database. Markdown displays are views, not a second authority. Drafts are not approval; actual user acceptance is referenced before activation.
+
+Without an attached goal, Markdown drafts use `plans/` under the session's working directory, never a temporary directory. Attach a goal to use durable SQLite plans.

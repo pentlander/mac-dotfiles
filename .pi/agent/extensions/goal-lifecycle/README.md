@@ -11,8 +11,9 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-done` — confirm completion and clear the goal's native status.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
 - `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
-- `/goal-plan` — show the durable objective, current step, next action, blocker, checklist, and recent decisions.
-- `/goal-plan open` — project the goal checklist into cmux and open its native todo pane.
+- `/goal-plan` — show durable plan/phase outlines and current progress.
+- `/goal-plan <plan-id>` — show the full plan, acceptance criteria, dependencies, and progress.
+- `/goal-plan open` — project a compact phase/task view into cmux and open its native todo pane.
 
 `--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
 
@@ -20,9 +21,26 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 
 The `goal_progress` agent tool maintains a bounded progress ledger for the attached goal. It can update the summary, add decisions, and add, start, complete, reopen, or remove checklist items. Pi is instructed to update it only at meaningful milestones, never after every tool call and never with hidden reasoning, credentials, commands, prompts, or raw output.
 
-The current ledger is appended to the system prompt at the beginning of each agent run, so it survives session compaction, reloads, parking, and resumption without adding repeated messages to session history. Starting or completing a task keeps `current step` and `next action` aligned automatically.
+The `context` hook supplies a fresh, non-persisted `goal-working-state` message before each model call, including after mid-run compaction. It contains a bounded progress brief and plan outline, rather than repeatedly appending state to session history. Completed tasks become counts in the brief; `goal_progress show` still returns the entire checklist. Starting or completing a task keeps `current step` and `next action` aligned automatically.
 
-The SQLite ledger is canonical. Agent-managed checklist items are projected to cmux's native per-workspace todo list with a goal ownership prefix; unrelated user todos are preserved. Socket failures are reported and never cause a CLI fallback.
+The SQLite ledger is canonical. Phases and tasks are projected to cmux's native todo list with a goal ownership prefix; unrelated user todos are preserved. The view prioritizes unfinished phases and current/open tasks within cmux's 50-item limit. Trimming the projection never deletes SQLite tasks. Socket failures are reported and never cause a CLI fallback.
+
+## Durable plans
+
+`goal_plan` adds the missing goal → plan → phases → tasks layer. A plan stores its scope, approach, constraints, acceptance criteria, risks, optional design details, and stable ordered phases with dependencies. Simple goals can still use standalone tasks.
+
+- Actions: `list`, `show`, `create`, `update`, `add_phase`, `update_phase`, `set_state`, and `revisions`.
+- Plan states: `draft`, `active`, `deferred`, `completed`, `superseded`. At most one plan is active per goal, enforced by SQLite. Activating another requires explicitly deferring or superseding the current plan.
+- Phase states: `pending`, `in_progress`, `blocked`, `completed`, `deferred`. Dependencies must be acyclic and completed before a dependent phase starts or completes. Only one phase per plan can be in progress.
+- Existing-plan writes require `expectedRevision` and a concise `reason`. Transactions reject stale updates. The latest 20 revision snapshots retain source session/entry references; task progress is stored separately, not rolled back by plan reads.
+- Draft creation does not assert approval. Activation requires `approvalEntryId` referencing a user message on the current branch (`latest` resolves to the latest user message). The tool verifies provenance, not the meaning of consent; the agent must only cite actual approval. Scope/phase-definition edits clear approval and return active plans to draft. Separate publishing/destructive permission gates still apply.
+- Completing tasks does not complete phases, plans, or goals. Phase completion requires a visible evidence note and completed linked tasks. Blocked/deferred phases require a reason. Completing a plan requires every phase to be explicitly completed; deferred is not done.
+- `goal_progress add_task` accepts `phaseId` and `planRevision`. `link_task` attaches an existing task or unlinks it with an empty `phaseId`. Use full phase IDs from `goal_plan show`. Cross-plan reassignment requires unlinking first. Existing IDs and unassigned tasks survive migration.
+- Storage is bounded to 5 plans per goal, 12 phases per plan, 48KB per plan snapshot, and 20 snapshots per plan. Field limits are enforced, including 24KB for detailed Markdown. The plan outline is bounded to 16KiB and includes all non-final plans' phases, even those without tasks. Full constraints and details are available through `show`.
+
+`/plan` remains optional exploration mode, but attached goals use `goal_plan` instead of a temporary Markdown authority. Agent-managed saving happens during normal conversation; no manual save or handoff command is required. Full plan text can be viewed as Markdown, but SQLite is the only editable runtime authority.
+
+This extension does not yet implement history search, a custom compactor, or duplicate-output pruning. The fresh context projection makes current plans available to normal Pi compaction/resumption; it does not change Pi's summary algorithm.
 
 ## Workspace placement
 
@@ -42,9 +60,9 @@ All workflow state is stored in one user-level SQLite database:
 ~/.local/state/pi-workflow/workflow.db
 ```
 
-The database contains `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events` tables. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
+Schema version 4 adds `goal_plans`, `goal_plan_phases`, `goal_task_phases`, and `goal_plan_revisions` alongside `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events`. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
 
-Records contain structured identifiers and bounded user-visible progress only: goal name/status, objective, current/next steps, blocker, checklist outcomes, decisions, repository and jj workspace/change IDs, Pi session ID, cmux workspace/surface IDs, ancestry, timestamps, and external-run references. Legacy per-goal JSON and per-workspace JSONL event files are imported transactionally and removed after successful migration.
+Records contain bounded user-visible plans/progress, revision source references, and structured identifiers: goal name/status, objective, current/next steps, blocker, checklist outcomes, decisions, repository and jj workspace/change IDs, Pi session ID, cmux workspace/surface IDs, ancestry, timestamps, and external-run references. Legacy per-goal JSON and per-workspace JSONL event files are imported transactionally and removed after successful migration.
 
 The environment variable `PI_WORKFLOW_STATE_DIR` overrides the state root for tests. `PI_GOAL_ID` binds a newly launched Pi process to the pre-created goal record.
 

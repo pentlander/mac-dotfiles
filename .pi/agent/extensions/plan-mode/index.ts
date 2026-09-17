@@ -6,52 +6,51 @@
  * - Bash restricted to safe read-only commands
  * - Exception: .md files can always be written/edited
  *
- * Plans are written to plans/ if it exists, otherwise to a tmp dir.
+ * Attached goals use SQLite plans. Unattached drafts use the workspace plans/ directory.
  *
  * Toggle: /plan or Ctrl+Alt+P
  */
 
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Key } from "@mariozechner/pi-tui";
-import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Key } from "@earendil-works/pi-tui";
+import { resolve } from "node:path";
+import { goalForContext } from "../goal-lifecycle/registry.js";
 import { isSafeCommand } from "./utils.js";
 
 const PLAN_MODE_TOOLS = [
 	"read", "bash", "write", "edit", "grep", "find", "ls",
 	// Read-only extension tools
-	"code_nav", "find_identifiers", "string_search", "jb_symbol", "jb_problems",
+	"code_nav", "find_identifiers", "string_search", "semantic_search", "jb_symbol", "jb_problems",
+	// Durable plan bookkeeping is allowed, like editing a design document.
+	"goal_plan",
 ];
 
 export default function planModeExtension(pi: ExtensionAPI): void {
 	let planModeEnabled = false;
 	let savedActiveTools: string[] | null = null;
-	let planDir: string | null = null;
+	function planLocation(ctx: ExtensionContext): string {
+		const goal = goalForContext(process.env.PI_GOAL_ID, process.env.CMUX_WORKSPACE_ID, ctx.sessionManager.getSessionId());
+		return goal
+			? `Use goal_plan to read and maintain the attached goal's SQLite plan. Save drafts, phases, constraints, and acceptance criteria there; do not create a second authoritative Markdown plan. Record actual user approval before activation.`
+			: `No goal is attached. Draft Markdown may be saved under ${resolve(ctx.cwd, "plans")}; attach a goal to use durable SQLite plans. Never use temporary directories for plans.`;
+	}
 
-	function getPlanDir(): string {
-		if (planDir) return planDir;
-		const local = resolve("plans");
-		if (existsSync(local)) {
-			planDir = local;
-		} else {
-			planDir = join(tmpdir(), `pi-plans-${Date.now()}`);
-		}
-		return planDir;
+	function enablePlanTools(): void {
+		const available = new Set(pi.getAllTools().map((tool) => tool.name));
+		pi.setActiveTools(PLAN_MODE_TOOLS.filter((name) => available.has(name)));
 	}
 
 	function isMdPath(path: string): boolean {
 		return path.endsWith(".md");
 	}
 
-	function togglePlanMode(ctx: { ui: { notify: (msg: string, kind?: string) => void } }): void {
+	function togglePlanMode(ctx: ExtensionContext): void {
 		planModeEnabled = !planModeEnabled;
 
 		if (planModeEnabled) {
 			savedActiveTools = pi.getActiveTools();
-			pi.setActiveTools(PLAN_MODE_TOOLS);
-			const dir = getPlanDir();
-			ctx.ui.notify(`Plan mode on. Writes restricted to .md files. Plan dir: ${dir}`);
+			enablePlanTools();
+			ctx.ui.notify(`Plan mode on. Code writes blocked; plan bookkeeping allowed. ${planLocation(ctx)}`);
 		} else {
 			pi.setActiveTools(savedActiveTools ?? pi.getActiveTools());
 			savedActiveTools = null;
@@ -60,7 +59,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		updateStatus(ctx);
 	}
 
-	function updateStatus(ctx: { ui: { setStatus: (key: string, value: string | undefined) => void } }): void {
+	function updateStatus(ctx: ExtensionContext): void {
 		ctx.ui.setStatus("plan-mode", planModeEnabled ? "⏸ plan" : undefined);
 	}
 
@@ -107,24 +106,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 
 	// Inject plan mode context
-	pi.on("before_agent_start", async () => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		if (!planModeEnabled) return;
 
-		const dir = getPlanDir();
 		return {
-			message: {
-				customType: "plan-mode-context",
-				content: `[PLAN MODE ACTIVE]
+			systemPrompt: `${event.systemPrompt}\n\n[PLAN MODE ACTIVE]
 You are in plan mode — a read-only exploration mode for safe code analysis.
 
 Restrictions:
 - You can ONLY write/edit .md files (all other writes are blocked)
 - Bash is restricted to read-only commands
-- Write plans to: ${dir}
+- Durable plan bookkeeping with goal_plan is allowed; it does not authorize implementation.
+- ${planLocation(ctx)}
 
-Explore the code, ask clarifying questions, and write your plan as markdown.`,
-				display: false,
-			},
+Explore the code, ask clarifying questions, and save the plan.`,
 		};
 	});
 
@@ -143,7 +138,8 @@ Explore the code, ask clarifying questions, and write your plan as markdown.`,
 	pi.on("session_start", async (_event, ctx) => {
 		if (pi.getFlag("plan") === true) {
 			planModeEnabled = true;
-			pi.setActiveTools(PLAN_MODE_TOOLS);
+			savedActiveTools = pi.getActiveTools();
+			enablePlanTools();
 		}
 		updateStatus(ctx);
 	});

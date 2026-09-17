@@ -1,6 +1,6 @@
 # Durable plans and automatic context management
 
-Status: proposed implementation design; no runtime changes implemented by this document.
+Status: approved implementation design. This file is the original design reference; runtime plan/progress state belongs in SQLite.
 Goal: Pi workflow infrastructure (e15fbe81).
 
 ## Outcome

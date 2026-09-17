@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 3;
+const GOAL_INVARIANTS_VERSION = 3;
 
 export function workflowStateRoot() {
   return process.env.PI_WORKFLOW_STATE_DIR
@@ -125,7 +125,7 @@ function initializeSchema(db) {
 }
 
 function enforceGoalInvariants(db) {
-  const migrated = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(SCHEMA_VERSION);
+  const migrated = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(GOAL_INVARIANTS_VERSION);
   const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'goals_single_active_idx'").get();
   if (migrated && indexed) return;
 
@@ -139,7 +139,7 @@ function enforceGoalInvariants(db) {
     }
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS goals_single_active_idx ON goals(status) WHERE status = 'active'");
     db.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-      .run(SCHEMA_VERSION, new Date().toISOString());
+      .run(GOAL_INVARIANTS_VERSION, new Date().toISOString());
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
@@ -269,6 +269,66 @@ function migrateLegacyJson(db) {
   }
 }
 
+function migrateGoalPlans(db) {
+  if (db.prepare("SELECT 1 FROM schema_migrations WHERE version = 4").get()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS goal_plans (
+        id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        state TEXT NOT NULL CHECK (state IN ('draft', 'active', 'deferred', 'completed', 'superseded')),
+        content_json TEXT NOT NULL CHECK (json_valid(content_json)),
+        approval_json TEXT CHECK (approval_json IS NULL OR json_valid(approval_json)),
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(goal_id, id)
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS goal_plans_active_idx ON goal_plans(goal_id) WHERE state = 'active';
+      CREATE TABLE IF NOT EXISTS goal_plan_phases (
+        id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        title TEXT NOT NULL,
+        acceptance TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'in_progress', 'blocked', 'completed', 'deferred')),
+        dependencies_json TEXT NOT NULL CHECK (json_valid(dependencies_json)),
+        note TEXT NOT NULL,
+        UNIQUE(plan_id, position),
+        UNIQUE(goal_id, id),
+        FOREIGN KEY(goal_id, plan_id) REFERENCES goal_plans(goal_id, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS goal_plan_phases_current_idx
+        ON goal_plan_phases(plan_id) WHERE state = 'in_progress';
+      CREATE UNIQUE INDEX IF NOT EXISTS goal_tasks_goal_id_idx ON goal_tasks(goal_id, id);
+      CREATE TABLE IF NOT EXISTS goal_task_phases (
+        task_id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL,
+        phase_id TEXT NOT NULL,
+        FOREIGN KEY(goal_id, task_id) REFERENCES goal_tasks(goal_id, id) ON DELETE CASCADE,
+        FOREIGN KEY(goal_id, phase_id) REFERENCES goal_plan_phases(goal_id, id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS goal_plan_revisions (
+        plan_id TEXT NOT NULL REFERENCES goal_plans(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+        source_json TEXT NOT NULL CHECK (json_valid(source_json)),
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(plan_id, revision)
+      ) STRICT;
+      INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+    `);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function openWorkflowDatabase() {
   const databasePath = workflowDatabasePath();
   ensurePermissions(databasePath);
@@ -277,6 +337,7 @@ export function openWorkflowDatabase() {
   ensurePermissions(databasePath);
   migrateLegacyJson(db);
   enforceGoalInvariants(db);
+  migrateGoalPlans(db);
   return db;
 }
 

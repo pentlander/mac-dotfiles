@@ -6,6 +6,7 @@ import { Type, type Static } from "typebox";
 import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import type { CmuxTransport } from "../../lib/cmux-rpc.js";
 import type { GoalRecord } from "./registry.js";
+import { formatGoalPlan, formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans, resolvePlan } from "./plans.js";
 
 export type GoalTaskState = "pending" | "in_progress" | "completed";
 
@@ -15,6 +16,9 @@ export interface GoalTask {
   text: string;
   state: GoalTaskState;
   origin: "user" | "agent";
+  phaseId?: string;
+  phaseTitle?: string;
+  planId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -56,10 +60,13 @@ const GoalProgressParams = Type.Object({
     "complete_task",
     "reopen_task",
     "remove_task",
+    "link_task",
     "add_decision",
     "clear_blocker",
   ] as const, { description: "Progress operation. Defaults to show." })),
-  task: Type.Optional(Type.String({ description: "Task number or ID for task state/remove operations." })),
+  task: Type.Optional(Type.String({ description: "Task number or ID for task state/remove/link operations." })),
+  phaseId: Type.Optional(Type.String({ description: "Full phase ID for add_task/link_task. Empty string unlinks with link_task." })),
+  planRevision: Type.Optional(Type.Integer({ minimum: 1, description: "Expected plan revision, required when linking/unlinking a phase." })),
   text: Type.Optional(Type.String({ description: "Task or decision text." })),
   objective: Type.Optional(Type.String({ description: "Concise goal outcome. Empty string clears it." })),
   currentStep: Type.Optional(Type.String({ description: "Current concrete step. Empty string clears it." })),
@@ -91,7 +98,9 @@ function nullableColumn(row: Row | undefined, name: string): string | undefined 
 
 function readProgressFromDatabase(db: DatabaseSync, goalId: string): GoalProgress {
   const summary = db.prepare("SELECT * FROM goal_progress WHERE goal_id = ?").get(goalId) as Row | undefined;
-  const taskRows = db.prepare("SELECT * FROM goal_tasks WHERE goal_id = ? ORDER BY position").all(goalId) as Row[];
+  const taskRows = db.prepare(`SELECT t.*, f.id AS phase_id, f.title AS phase_title, f.plan_id
+    FROM goal_tasks t LEFT JOIN goal_task_phases l ON l.task_id = t.id
+    LEFT JOIN goal_plan_phases f ON f.id = l.phase_id WHERE t.goal_id = ? ORDER BY t.position`).all(goalId) as Row[];
   const decisionRows = db.prepare("SELECT * FROM goal_decisions WHERE goal_id = ? ORDER BY created_at DESC LIMIT ?").all(goalId, MAX_DECISIONS) as Row[];
   return {
     goalId,
@@ -106,6 +115,9 @@ function readProgressFromDatabase(db: DatabaseSync, goalId: string): GoalProgres
       text: String(row.text),
       state: String(row.state) as GoalTaskState,
       origin: String(row.origin) as GoalTask["origin"],
+      phaseId: nullableColumn(row, "phase_id"),
+      phaseTitle: nullableColumn(row, "phase_title"),
+      planId: nullableColumn(row, "plan_id"),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     })),
@@ -188,7 +200,7 @@ function resolveTask(progress: GoalProgress, selector: string): GoalTask {
   return matches[0]!;
 }
 
-export function addGoalTask(goalId: string, text: string, origin: GoalTask["origin"]): GoalProgress {
+export function addGoalTask(goalId: string, text: string, origin: GoalTask["origin"], phaseId?: string, planRevision?: number): GoalProgress {
   const taskText = bounded(text, 240, "task")!;
   const db = openWorkflowDatabase();
   try {
@@ -196,10 +208,12 @@ export function addGoalTask(goalId: string, text: string, origin: GoalTask["orig
       const current = readProgressFromDatabase(db, goalId);
       if (current.tasks.length >= MAX_TASKS) throw new Error(`A goal may have at most ${MAX_TASKS} tasks`);
       const now = new Date().toISOString();
+      const id = randomUUID();
       db.prepare(`
         INSERT INTO goal_tasks(id, goal_id, position, text, state, origin, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
-      `).run(randomUUID(), goalId, current.tasks.length, taskText, origin, now, now);
+      `).run(id, goalId, current.tasks.length, taskText, origin, now, now);
+      if (phaseId) linkTaskToPhase(db, goalId, id, phaseId, planRevision);
       if (!current.currentStep && !current.nextAction) writeSummary(db, { ...current, nextAction: taskText }, now);
       return readProgressFromDatabase(db, goalId);
     });
@@ -208,12 +222,30 @@ export function addGoalTask(goalId: string, text: string, origin: GoalTask["orig
   }
 }
 
+export function assignGoalTaskPhase(goalId: string, selector: string, phaseId: string, planRevision?: number): GoalProgress {
+  const db = openWorkflowDatabase();
+  try {
+    return withTransaction(db, () => {
+      const task = resolveTask(readProgressFromDatabase(db, goalId), selector);
+      linkTaskToPhase(db, goalId, task.id, phaseId, planRevision);
+      return readProgressFromDatabase(db, goalId);
+    });
+  } finally { db.close(); }
+}
+
 export function updateGoalTask(goalId: string, selector: string, state: GoalTaskState): GoalProgress {
   const db = openWorkflowDatabase();
   try {
     return withTransaction(db, () => {
       const current = readProgressFromDatabase(db, goalId);
       const task = resolveTask(current, selector);
+      if (task.phaseId && state !== "completed") {
+        const phase = db.prepare(`SELECT f.state, p.state AS plan_state FROM goal_plan_phases f
+          JOIN goal_plans p ON p.id = f.plan_id WHERE f.id = ?`).get(task.phaseId) as Row;
+        if (phase.state === "completed" || ["completed", "superseded"].includes(String(phase.plan_state))) {
+          throw new Error("Reopen the phase/plan before reopening or starting its task");
+        }
+      }
       const now = new Date().toISOString();
       if (state === "in_progress") {
         db.prepare("UPDATE goal_tasks SET state = 'pending', updated_at = ? WHERE goal_id = ? AND state = 'in_progress'").run(now, goalId);
@@ -293,7 +325,7 @@ export function formatGoalProgress(goal: GoalRecord, progress: GoalProgress): st
     lines.push("Tasks:");
     progress.tasks.forEach((task, index) => {
       const marker = task.state === "completed" ? "x" : task.state === "in_progress" ? ">" : " ";
-      lines.push(`  ${index + 1}. [${marker}] ${task.text} (${task.id.slice(0, 8)})`);
+      lines.push(`  ${index + 1}. [${marker}] ${task.text} (${task.id.slice(0, 8)})${task.phaseTitle ? ` — phase: ${task.phaseTitle}` : ""}`);
     });
   }
   if (progress.decisions.length) {
@@ -319,10 +351,12 @@ function goalProgressBrief(goal: GoalRecord, progress: GoalProgress): string {
     ...(progress.currentStep ? [`Current step: ${progress.currentStep}`] : []),
     ...(progress.nextAction ? [`Next action: ${progress.nextAction}`] : []),
     ...(progress.blocker ? [`Blocker: ${progress.blocker}`] : []),
-    ...(progress.tasks.length ? ["Checklist:", ...progress.tasks.map((task, index) => {
-      const marker = task.state === "completed" ? "x" : task.state === "in_progress" ? ">" : " ";
-      return `${index + 1}. [${marker}] ${task.text} (id ${task.id.slice(0, 8)})`;
-    })] : []),
+    ...(progress.tasks.length ? [
+      `Tasks: ${progress.tasks.filter((task) => task.state === "completed").length}/${progress.tasks.length} completed. Open tasks (up to 12; goal_progress show lists all):`,
+      ...progress.tasks.filter((task) => task.state !== "completed")
+        .sort((a, b) => Number(b.state === "in_progress") - Number(a.state === "in_progress")).slice(0, 12).map((task) =>
+          `[${task.state === "in_progress" ? ">" : " "}] ${task.text} (id ${task.id.slice(0, 8)}${task.phaseId ? `; phase ${task.phaseId.slice(0, 8)}` : ""})`),
+    ] : []),
     ...(progress.decisions.length ? ["Recent decisions:", ...progress.decisions.slice(0, 5).map((item) => `- ${item.text}`)] : []),
     "Treat this ledger as the durable source of truth across compaction and resume. Use goal_progress only at meaningful milestones; keep entries concise and outcome-focused. Never store hidden reasoning, credentials, commands, raw tool output, or speculative completion.",
   ].join("\n");
@@ -345,14 +379,24 @@ export async function syncGoalProgressToCmux(cmux: CmuxTransport, goal: GoalReco
   const listed = await cmux.rpc("workspace.todo.list", { workspace_id: goal.cmux.workspaceId });
   const existing = Array.isArray(listed.items) ? listed.items.map(cmuxTodoItem).filter((item): item is Record<string, unknown> => Boolean(item)) : [];
   const preserved = existing.filter((item) => typeof item.text !== "string" || !item.text.startsWith(prefix));
-  const projected = progress.tasks.map((task) => ({
-    text: `${prefix}${task.text}`,
+  const plans = readGoalPlans(goal.id);
+  const selected = plans.find((plan) => plan.state === "active") ?? [...plans].reverse().find((plan) => plan.state === "draft");
+  const phases = (selected?.phases ?? []).filter((phase) => phase.state !== "completed").map((phase) => ({
+    text: `${prefix}Phase [${phase.state}]: ${phase.title}`,
+    state: phase.state === "in_progress" ? "in-progress" : "pending",
+    origin: "agent",
+  }));
+  const tasks = [...progress.tasks].sort((a, b) => {
+    const priority = { in_progress: 0, pending: 1, completed: 2 };
+    return priority[a.state] - priority[b.state];
+  }).map((task) => ({
+    text: `${prefix}${task.phaseTitle ? `${task.phaseTitle}: ` : ""}${task.text}`,
     state: task.state === "in_progress" ? "in-progress" : task.state,
     origin: task.origin,
   }));
-  if (preserved.length + projected.length > MAX_TASKS) {
-    throw new Error("cmux todo projection would exceed the 50-item workspace limit");
-  }
+  const slots = MAX_TASKS - preserved.length;
+  if (slots <= 0 && (phases.length || tasks.length)) throw new Error("No room for goal todos; unrelated cmux items were preserved");
+  const projected = [...phases, ...tasks].slice(0, Math.max(0, slots));
   await cmux.rpc("workspace.todo.set", { workspace_id: goal.cmux.workspaceId, items: [...preserved, ...projected] });
 }
 
@@ -383,7 +427,11 @@ function executeProgressAction(goal: GoalRecord, params: GoalProgressToolParams,
       ...(params.blocker !== undefined ? { blocker: params.blocker } : {}),
     });
   }
-  if (action === "add_task") return addGoalTask(goal.id, requireText(params.text, "task"), origin);
+  if (action === "add_task") return addGoalTask(goal.id, requireText(params.text, "task"), origin, params.phaseId, params.planRevision);
+  if (action === "link_task") {
+    if (params.phaseId === undefined) throw new Error("link_task requires phaseId (empty string unlinks)");
+    return assignGoalTaskPhase(goal.id, requireText(params.task, "task selector"), params.phaseId, params.planRevision);
+  }
   if (action === "add_decision") return addGoalDecision(goal.id, requireText(params.text, "decision"));
   if (action === "clear_blocker") return setGoalProgressSummary(goal.id, { blocker: "" });
   const selector = requireText(params.task, "task selector");
@@ -395,6 +443,7 @@ function executeProgressAction(goal: GoalRecord, params: GoalProgressToolParams,
 }
 
 export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, resolveGoal: GoalResolver): void {
+  registerGoalPlans(pi, resolveGoal, (goal) => syncAfterMutation(cmux, goal, readGoalProgress(goal.id)));
   pi.registerTool({
     name: "goal_progress",
     label: "Goal progress",
@@ -409,28 +458,18 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     parameters: GoalProgressParams,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const goal = resolveGoal(ctx);
-      if (!goal) {
-        return { content: [{ type: "text", text: "No goal is attached to this workspace. Use /goal first." }], isError: true, details: {} };
-      }
-      try {
-        const progress = executeProgressAction(goal, params, "agent");
-        const warning = params.action === "show" ? "" : await syncAfterMutation(cmux, goal, progress);
-        return {
-          content: [{ type: "text", text: `${formatGoalProgress(goal, progress)}${warning}` }],
-          details: { goalId: goal.id, taskCount: progress.tasks.length, action: params.action },
-        };
-      } catch (error) {
-        return {
-          content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
-          isError: true,
-          details: { goalId: goal.id, action: params.action },
-        };
-      }
+      if (!goal) throw new Error("No goal is attached to this workspace. Use /goal first.");
+      const progress = executeProgressAction(goal, params, "agent");
+      const warning = !params.action || params.action === "show" ? "" : await syncAfterMutation(cmux, goal, progress);
+      return {
+        content: [{ type: "text", text: `${formatGoalProgress(goal, progress)}${warning}` }],
+        details: { goalId: goal.id, taskCount: progress.tasks.length, action: params.action },
+      };
     },
   });
 
   pi.registerCommand("goal-plan", {
-    description: "Show durable progress for the current goal, or open its cmux todo pane with /goal-plan open",
+    description: "Show durable plan outlines and progress; /goal-plan <id> shows full plan; /goal-plan open opens cmux todos",
     handler: async (args, ctx) => {
       const goal = resolveGoal(ctx);
       if (!goal) {
@@ -447,23 +486,40 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
         }
         return;
       }
-      ctx.ui.notify(formatGoalProgress(goal, progress), "info");
+      const plans = readGoalPlans(goal.id);
+      try {
+        const planText = args.trim() ? formatGoalPlan(resolvePlan(plans, args.trim())) : formatPlanBrief(plans);
+        ctx.ui.notify([planText, formatGoalProgress(goal, progress)].filter(Boolean).join("\n\n"), "info");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
     },
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    if (!resolveGoal(ctx)) return;
+    return { systemPrompt: `${event.systemPrompt}\n\nDurable goal progress and plans are supplied in the goal-working-state context message. SQLite is the canonical source of current workflow state. Read full plan details when needed; do not mistake task completion for completion of all planned scope.` };
+  });
+
+  pi.on("context", async (event, ctx) => {
+    const messages = event.messages.filter((message) => !(message.role === "custom" && message.customType === "goal-working-state"));
     const goal = resolveGoal(ctx);
-    if (!goal) return;
+    if (!goal) return { messages };
     const progress = readGoalProgress(goal.id);
-    if (!hasProgress(progress)) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n${goalProgressBrief(goal, progress)}` };
+    const plans = readGoalPlans(goal.id);
+    if (!hasProgress(progress) && !plans.length) return { messages };
+    return { messages: [...messages, {
+      role: "custom" as const, customType: "goal-working-state", display: false,
+      content: [goalProgressBrief(goal, progress), formatPlanBrief(plans)].filter(Boolean).join("\n\n"),
+      timestamp: 0,
+    }] };
   });
 
   pi.on("session_start", async (_event, ctx) => {
     const goal = resolveGoal(ctx);
     if (!goal) return;
     const progress = readGoalProgress(goal.id);
-    if (!progress.tasks.length) return;
+    if (!progress.tasks.length && !readGoalPlans(goal.id).length) return;
     try {
       await syncGoalProgressToCmux(cmux, goal, progress);
     } catch (error) {
