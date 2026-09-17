@@ -1,8 +1,18 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
+import { openWorkflowDatabase as openBaseWorkflowDatabase } from "../../lib/workflow-store.mjs";
+import { migrateGoalHistory } from "../../lib/workflow-history-schema.mjs";
 import { findingText } from "./history-privacy.js";
+
+function openWorkflowDatabase() {
+  const db = openBaseWorkflowDatabase();
+  try {
+    // A native initializer cached before /reload may only know schema v5.
+    migrateGoalHistory(db);
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
 
 export const MAX_HISTORY_SESSIONS = 16;
 export interface HistorySession { sessionId: string; file: string; leafId: string | null; }

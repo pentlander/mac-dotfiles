@@ -88,7 +88,9 @@ A custom compactor and duplicate-output pruning remain unimplemented. The fresh 
 
 Never put prompts, commands, raw tool output, copied transcript excerpts, credentials, or private reasoning into findings. Findings do not approve work, complete tasks, or override plans. The working-state projection exposes only their count and retrieval instructions, not an ever-growing recap.
 
-Session bindings are saved on attachment, startup, settlement, tree navigation, compaction, and shutdown. SQLite stores only these references and concise findings, with no transcript/query cache. `history_lookup` is also available in exploration mode. Reload Pi to register the new tools; deterministic fixtures and a read-only probe of an older real-session entry were verified before reload.
+Session bindings are saved on attachment, startup, settlement, tree navigation, compaction, and shutdown. SQLite stores only these references and concise findings, with no transcript/query cache. `history_lookup` is also available in exploration mode.
+
+Recovery consumers recheck schema v6 on their open connection, using the same transactional migration as the shared database initializer. This matters during `/reload`: native `.mjs` imports can remain cached even while TypeScript consumers reload. A stale v5 initializer must not leave the new tools without their tables. Regression fixtures cover that upgrade path, idempotence, and rollback on failure. Live verification recovered an older entry by stable reference, searched history, saved/reread a source-backed finding, and exercised bulk task creation. Automatic compaction remains unchanged.
 
 ## Workspace placement
 

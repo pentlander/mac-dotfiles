@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { createJiti } from "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.mjs";
 const piRoot = "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent";
 const jiti = createJiti(import.meta.url, { alias: {
@@ -17,6 +19,7 @@ const { redactHistory } = await jiti.import("./history-privacy.ts");
 const { registerGoalHistory } = await jiti.import("./history-tools.ts");
 const registry = await jiti.import("./registry.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
+const { migrateGoalHistory } = await import("../../lib/workflow-history-schema.mjs");
 
 const user = (id, parentId, text) => ({ id, parentId, type: "message", message: { role: "user", content: text } });
 function fixture() {
@@ -66,6 +69,56 @@ function fixture() {
   return { root, current, goal, session, lookup, finding, tools, events,
     restore() { if (old === undefined) delete process.env.PI_WORKFLOW_STATE_DIR; else process.env.PI_WORKFLOW_STATE_DIR = old; fs.rmSync(root, { recursive: true, force: true }); } };
 }
+
+test("reloaded recovery consumers upgrade v5 even when the native database opener is stale", async () => {
+  const app = fixture();
+  try {
+    const db = openWorkflowDatabase();
+    db.exec("DROP TABLE goal_findings; DROP TABLE goal_history_sessions; DELETE FROM schema_migrations WHERE version = 6");
+    db.close();
+    const legacyFile = path.join(app.root, "legacy-opener.mjs");
+    fs.writeFileSync(legacyFile, `import { DatabaseSync } from "node:sqlite";
+      export function openWorkflowDatabase() {
+        const db = new DatabaseSync(${JSON.stringify(path.join(app.root, "state", "workflow.db"))});
+        db.exec("PRAGMA foreign_keys=ON"); return db;
+      }`);
+    const helperFile = path.join(app.root, "reloaded-history-store.ts");
+    const source = fs.readFileSync(new URL("./history-store.ts", import.meta.url), "utf8")
+      .replace('"../../lib/workflow-store.mjs"', JSON.stringify(legacyFile))
+      .replace('"../../lib/workflow-history-schema.mjs"', JSON.stringify(fileURLToPath(new URL("../../lib/workflow-history-schema.mjs", import.meta.url))))
+      .replace('"./history-privacy.js"', JSON.stringify(fileURLToPath(new URL("./history-privacy.ts", import.meta.url))));
+    fs.writeFileSync(helperFile, source);
+    const reloaded = await jiti.import(helperFile);
+    assert.deepEqual(reloaded.readGoalFindings(app.goal.id), []);
+    assert.equal(reloaded.goalHistorySessions(app.goal.id)[0].file, app.current.file, "migration backfills saved session references");
+    reloaded.rememberGoalSession(app.goal.id, app.current.ctx);
+    const finding = reloaded.saveGoalFinding(app.goal.id, "Publishing remains user-owned.", ["fixture-ref"], { sessionId: app.current.id, entryId: "u1" });
+    for (let i = 0; i < 2; i++) {
+      assert.equal(reloaded.goalHistorySessions(app.goal.id)[0].leafId, app.current.leaf);
+      assert.deepEqual(reloaded.readGoalFindings(app.goal.id), [finding]);
+    }
+    const checked = new DatabaseSync(path.join(app.root, "state", "workflow.db"));
+    try {
+      assert.equal(checked.prepare("SELECT count(*) AS n FROM schema_migrations WHERE version=6").get().n, 1);
+      assert.deepEqual(checked.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { checked.close(); }
+  } finally { app.restore(); }
+});
+
+test("history migration rolls back on failure and can retry without partial tables", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT);
+      CREATE TABLE goals(id TEXT PRIMARY KEY, pi_session_id TEXT, updated_at TEXT)`);
+    assert.throws(() => migrateGoalHistory(db), /pi_session_file/);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('goal_history_sessions','goal_findings')").get().n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM schema_migrations").get().n, 0);
+    db.exec("ALTER TABLE goals ADD COLUMN pi_session_file TEXT");
+    migrateGoalHistory(db);
+    migrateGoalHistory(db);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM schema_migrations WHERE version=6").get().n, 1);
+  } finally { db.close(); }
+});
 
 test("recovers compacted ancestors and retained-tail text by stable reference, not off-branch or private fields", async () => {
   const app = fixture();
