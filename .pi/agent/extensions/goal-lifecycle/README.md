@@ -11,9 +11,10 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-done` — confirm completion and clear the goal's native status.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
 - `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
-- `/goal-plan` — show durable plan/phase outlines and current progress.
-- `/goal-plan <plan-id>` — show the full plan, acceptance criteria, dependencies, and progress.
-- `/goal-plan open` — project a compact phase/task view into cmux and open its native todo pane.
+- `/goal-plan` — open a read-only Markdown view of the goal's plans and progress in a native cmux pane.
+- `/goal-plan <plan-id>` — open a Markdown view of one plan, its phases, acceptance criteria, and progress.
+- `/goal-plan open [plan-id]` — alias for opening the Markdown view (no longer opens todos).
+- `/goal-plan todos` — project a compact phase/task view into cmux and open its native todo pane.
 
 `--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
 
@@ -39,6 +40,12 @@ The SQLite ledger is canonical. Phases and tasks are projected to cmux's native 
 - Storage is bounded to 5 plans per goal, 12 phases per plan, 48KB per plan snapshot, and 20 snapshots per plan. Field limits are enforced, including 24KB for detailed Markdown. The plan outline is bounded to 16KiB and includes all non-final plans' phases, even those without tasks. Full constraints and details are available through `show`.
 
 `/plan` remains optional exploration mode, but attached goals use `goal_plan` instead of a temporary Markdown authority. Agent-managed saving happens during normal conversation; no manual save or handoff command is required. Full plan text can be viewed as Markdown, but SQLite is the only editable runtime authority.
+
+### Native Markdown viewer
+
+The slash command opens cmux's native Markdown viewer, not a long Pi notification. It generates disposable mode-0400 Markdown files under `~/.local/state/pi-workflow/views/` (mode 0700), honoring the workflow state-root override. SQLite remains canonical; edits to the view are never imported. Existing views refresh after plan/progress tool mutations, session startup/reload, and reopening. No background server or polling is required.
+
+Authenticated socket RPC uses `file.open` to reuse the viewer for the exact file path, including after a Pi reload. A new view uses cmux's preview pane, or is split to the right if cmux added it as a tab. Existing views are focused without further splitting. The command emits only a short success/error notice in Pi; socket failures remain visible with no CLI fallback. `/goal-plan todos` retains the separate native todo UI. The agent's `goal_plan` tool still returns structured plan text for its own work.
 
 This extension does not yet implement history search, a custom compactor, or duplicate-output pruning. The fresh context projection makes current plans available to normal Pi compaction/resumption; it does not change Pi's summary algorithm.
 

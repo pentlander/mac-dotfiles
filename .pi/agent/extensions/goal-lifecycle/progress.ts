@@ -6,7 +6,8 @@ import { Type, type Static } from "typebox";
 import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import type { CmuxTransport } from "../../lib/cmux-rpc.js";
 import type { GoalRecord } from "./registry.js";
-import { formatGoalPlan, formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans, resolvePlan } from "./plans.js";
+import { formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans } from "./plans.js";
+import { openGoalPlanView, refreshGoalPlanViews } from "./plan-view.js";
 
 export type GoalTaskState = "pending" | "in_progress" | "completed";
 
@@ -401,12 +402,18 @@ export async function syncGoalProgressToCmux(cmux: CmuxTransport, goal: GoalReco
 }
 
 async function syncAfterMutation(cmux: CmuxTransport, goal: GoalRecord, progress: GoalProgress): Promise<string> {
+  const warnings: string[] = [];
+  try {
+    refreshGoalPlanViews(goal, progress);
+  } catch (error) {
+    warnings.push(`Plan view refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
   try {
     await syncGoalProgressToCmux(cmux, goal, progress);
-    return "";
   } catch (error) {
-    return `\ncmux todo sync failed: ${error instanceof Error ? error.message : String(error)}`;
+    warnings.push(`cmux todo sync failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+  return warnings.length ? `\n${warnings.join("\n")}` : "";
 }
 
 function requireText(value: string | undefined, label: string): string {
@@ -469,7 +476,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
   });
 
   pi.registerCommand("goal-plan", {
-    description: "Show durable plan outlines and progress; /goal-plan <id> shows full plan; /goal-plan open opens cmux todos",
+    description: "Open a read-only Markdown plan pane in cmux; optional plan ID; /goal-plan todos opens the todo pane",
     handler: async (args, ctx) => {
       const goal = resolveGoal(ctx);
       if (!goal) {
@@ -477,7 +484,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
         return;
       }
       const progress = readGoalProgress(goal.id);
-      if (args.trim().toLowerCase() === "open") {
+      if (args.trim().toLowerCase() === "todos") {
         try {
           await syncGoalProgressToCmux(cmux, goal, progress);
           await cmux.rpc("workspace.todo.open", { workspace_id: goal.cmux.workspaceId });
@@ -486,10 +493,10 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
         }
         return;
       }
-      const plans = readGoalPlans(goal.id);
       try {
-        const planText = args.trim() ? formatGoalPlan(resolvePlan(plans, args.trim())) : formatPlanBrief(plans);
-        ctx.ui.notify([planText, formatGoalProgress(goal, progress)].filter(Boolean).join("\n\n"), "info");
+        const selector = args.trim().replace(/^open(?:\s+|$)/i, "").trim();
+        await openGoalPlanView(cmux, goal, progress, selector || undefined);
+        ctx.ui.notify("Opened read-only plan view in cmux", "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
@@ -520,10 +527,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     if (!goal) return;
     const progress = readGoalProgress(goal.id);
     if (!progress.tasks.length && !readGoalPlans(goal.id).length) return;
-    try {
-      await syncGoalProgressToCmux(cmux, goal, progress);
-    } catch (error) {
-      ctx.ui.notify(`Goal todo sync failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-    }
+    const warning = await syncAfterMutation(cmux, goal, progress);
+    if (warning) ctx.ui.notify(warning.trim(), "warning");
   });
 }

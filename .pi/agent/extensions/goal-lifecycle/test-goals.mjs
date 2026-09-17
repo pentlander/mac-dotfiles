@@ -20,6 +20,7 @@ const helpers = await jiti.import("./index.ts");
 const registry = await jiti.import("./registry.ts");
 const progressHelpers = await jiti.import("./progress.ts");
 const planHelpers = await jiti.import("./plans.ts");
+const planView = await jiti.import("./plan-view.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
 const planMode = await jiti.import("../plan-mode/index.ts", { default: true });
 const cmuxHelpers = await jiti.import("../../lib/cmux-rpc.ts");
@@ -97,9 +98,20 @@ function fixture(options = {}) {
       return { code: 1, stdout: "", stderr: "unexpected command" };
     },
   };
+  const viewSurfaces = new Map();
   const cmux = {
     async rpc(method, params = {}) {
       cmuxCalls.push({ kind: "rpc", method, params });
+      if (method === "surface.list") return { surfaces: [
+        { id: "terminal", type: "terminal", pane_id: "terminal-pane" },
+        ...[...viewSurfaces.values()].map((id) => ({ id, type: "markdown", pane_id: `pane-${id}` })),
+      ] };
+      if (method === "file.open") {
+        if (options.failPlanView) throw new Error("viewer unavailable");
+        const id = viewSurfaces.get(params.path) ?? `markdown-${viewSurfaces.size + 1}`;
+        viewSurfaces.set(params.path, id);
+        return { surface_id: id, workspace_id: params.workspace_id, panel_type: "markdown", pane_id: options.viewerTab ? "terminal-pane" : `pane-${id}` };
+      }
       if (method === "workspace.create") {
         return {
           workspace_id: "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC",
@@ -505,7 +517,9 @@ test("durable goal progress tracks done, current, next, blockers, and decisions"
     assert.match(context.messages[0].content, /SQLite is the canonical source of truth/);
 
     await app.commands.get("goal-plan").handler("", app.ctx);
-    assert.match(app.notifications.at(-1).message, /Objective: Ship durable goal tracking/);
+    assert.equal(app.notifications.at(-1).message, "Opened read-only plan view in cmux");
+    const viewFile = app.cmuxCalls.findLast((call) => call.method === "file.open").params.path;
+    assert.match(fs.readFileSync(viewFile, "utf8"), /\*\*Objective:\*\* Ship durable goal tracking/);
   } finally {
     app.restore();
     fs.rmSync(app.root, { recursive: true, force: true });
@@ -608,7 +622,9 @@ test("plan tool validates approval provenance and rejects stale revisions", asyn
     assert.match(history.content[0].text, /Approval source: session-test\/approval-entry/);
     assert.match((await planTool(app, { action: "list" })).content[0].text, /draft/);
     await app.commands.get("goal-plan").handler(plan.id, app.ctx);
-    assert.match(app.notifications.at(-1).message, /Revised approach for review/);
+    assert.equal(app.notifications.at(-1).message, "Opened read-only plan view in cmux");
+    const viewFile = app.cmuxCalls.findLast((call) => call.method === "file.open").params.path;
+    assert.match(fs.readFileSync(viewFile, "utf8"), /Revised approach for review/);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
@@ -798,6 +814,92 @@ test("cmux projection keeps unrelated todos and saves plans when projection fail
     assert.match(result.content[0].text, /cmux todo sync failed: offline/);
     assert.equal(planHelpers.readGoalPlans(goal.id)[0].revision, 2);
     await assert.rejects(app.tools.get("goal_progress").execute("x", { action: "link_task", task: task.id, phaseId: plan.phases[0].id, planRevision: 1 }, undefined, undefined, app.ctx), /revision conflict/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-plan opens and reuses a native Markdown split without printing the plan", async () => {
+  const app = fixture({ viewerTab: true });
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    const file = planView.goalPlanViewPath(goal.id);
+    assert.match(fs.readFileSync(file, "utf8"), /Reliable long-running work/);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o400);
+    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+    assert.equal(app.notifications.at(-1).message, "Opened read-only plan view in cmux");
+    const firstMtime = fs.statSync(file).mtimeMs;
+    await app.commands.get("goal-plan").handler("open", app.ctx);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "surface.split_off").length, 1);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "surface.focus").length, 1);
+    assert.equal(fs.statSync(file).mtimeMs, firstMtime, "unchanged views do not reload needlessly");
+    assert.ok(app.cmuxCalls.every((call) => !["surface.send_text", "surface.read_text"].includes(call.method)));
+    await app.commands.get("goal-plan").handler(plan.id, app.ctx);
+    assert.equal(app.cmuxCalls.findLast((call) => call.method === "file.open").params.path, planView.goalPlanViewPath(goal.id, plan.id));
+    await app.commands.get("goal-plan").handler("todos", app.ctx);
+    assert.equal(app.cmuxCalls.at(-1).method, "workspace.todo.open");
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].revision, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("an already dedicated preview pane is focused without splitting it again", async () => {
+  const app = fixture();
+  try {
+    await attach(app);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    assert.equal(app.notifications.at(-1).message, "Opened read-only plan view in cmux");
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "surface.split_off").length, 0);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "surface.focus").length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("existing Markdown views refresh on mutations without importing file edits", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    await app.commands.get("goal-plan").handler(plan.id, app.ctx);
+    const file = planView.goalPlanViewPath(goal.id);
+    fs.chmodSync(file, 0o600);
+    fs.writeFileSync(file, "An edit to a disposable view is not a plan change");
+    await planTool(app, { action: "update", plan: plan.id, expectedRevision: 1,
+      content: { approach: "Updated canonical approach" }, reason: "Recorded refinement" });
+    for (const f of [file, planView.goalPlanViewPath(goal.id, plan.id)]) {
+      assert.match(fs.readFileSync(f, "utf8"), /Updated canonical approach/);
+      assert.doesNotMatch(fs.readFileSync(f, "utf8"), /An edit to a disposable view/);
+    }
+    const taskResult = await app.tools.get("goal_progress").execute("x", { action: "add_task", text: "Visible task update" }, undefined, undefined, app.ctx);
+    assert.match(taskResult.content[0].text, /Visible task update/);
+    assert.match(fs.readFileSync(file, "utf8"), /- \[ \] Visible task update/);
+    assert.equal(fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp")).length, 0);
+    assert.doesNotMatch(planHelpers.readGoalPlans(goal.id)[0].content.approach, /disposable/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan viewer fails visibly without a shell fallback or overwriting symlinks", async () => {
+  const app = fixture({ failPlanView: true });
+  try {
+    const goal = await attach(app);
+    draftPlan(goal.id);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    assert.equal(app.notifications.at(-1).level, "error");
+    assert.match(app.notifications.at(-1).message, /viewer unavailable/);
+    assert.equal(app.calls.some((call) => call.command === "cmux"), false);
+    const file = planView.goalPlanViewPath(goal.id);
+    fs.unlinkSync(file);
+    const outside = path.join(app.root, "unrelated.md");
+    fs.writeFileSync(outside, "Do not touch");
+    fs.symlinkSync(outside, file);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    assert.match(app.notifications.at(-1).message, /regular file/);
+    assert.equal(fs.readFileSync(outside, "utf8"), "Do not touch");
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].revision, 1);
+    fs.unlinkSync(file);
+    fs.rmdirSync(path.dirname(file));
+    fs.symlinkSync(app.root, path.dirname(file));
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    assert.match(app.notifications.at(-1).message, /not a symlink/);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
