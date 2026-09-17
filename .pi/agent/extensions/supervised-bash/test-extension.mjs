@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import { createJiti } from "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.mjs";
 
 const piRoot = "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent";
@@ -21,7 +22,9 @@ function createHarness() {
   const events = new Map();
   const messages = [];
   const notifications = [];
+  const bus = new EventEmitter();
   const pi = {
+    events: { on(name, listener) { bus.on(name, listener); return () => bus.off(name, listener); }, emit: (...args) => bus.emit(...args) },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -53,7 +56,7 @@ function createHarness() {
     },
   };
   events.get("session_start")({}, ctx);
-  return { tools, events, messages, notifications, ctx };
+  return { tools, events, messages, notifications, ctx, bus };
 }
 
 async function execute(tool, params, ctx, signal, onUpdate) {
@@ -64,6 +67,22 @@ async function execute(tool, params, ctx, signal, onUpdate) {
 function text(result) {
   return result.content.map((item) => item.text ?? "").join("");
 }
+
+test("lifecycle queries expose only job counts and unregister on shutdown", async () => {
+  const harness = createHarness();
+  const count = () => {
+    let value;
+    harness.bus.emit("supervised-bash:query-running", { reply: (running) => { value = running; } });
+    return value;
+  };
+  try {
+    assert.equal(count(), 0);
+    await execute(harness.tools.get("bash"), { command: "sleep 30", background: true }, harness.ctx);
+    assert.equal(count(), 1);
+    await harness.events.get("session_shutdown")({ reason: "quit" });
+    assert.equal(count(), undefined);
+  } finally { await harness.events.get("session_shutdown")({ reason: "quit" }); }
+});
 
 test("bg_watch waits once for exit while streaming progress to the TUI", async () => {
   const harness = createHarness();

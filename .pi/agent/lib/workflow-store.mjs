@@ -329,6 +329,33 @@ function migrateGoalPlans(db) {
   }
 }
 
+function migrateGoalLifecycle(db) {
+  if (db.prepare("SELECT 1 FROM schema_migrations WHERE version = 5").get()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 5").get()) {
+      db.exec(`
+        ALTER TABLE goals ADD COLUMN pi_session_file TEXT;
+        CREATE TABLE goal_runtimes (
+          goal_id TEXT PRIMARY KEY REFERENCES goals(id) ON DELETE CASCADE,
+          pid INTEGER NOT NULL, session_id TEXT NOT NULL, workspace_id TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE goal_resume_claims (
+          goal_id TEXT PRIMARY KEY REFERENCES goals(id) ON DELETE CASCADE,
+          operation_id TEXT NOT NULL UNIQUE, owner_pid INTEGER NOT NULL,
+          busy INTEGER NOT NULL CHECK(busy IN (0, 1)),
+          exhausted INTEGER NOT NULL DEFAULT 0 CHECK(exhausted IN (0, 1))
+        ) STRICT;
+        INSERT INTO schema_migrations(version, applied_at) VALUES (5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+      `);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function openWorkflowDatabase() {
   const databasePath = workflowDatabasePath();
   ensurePermissions(databasePath);
@@ -338,6 +365,7 @@ export function openWorkflowDatabase() {
   migrateLegacyJson(db);
   enforceGoalInvariants(db);
   migrateGoalPlans(db);
+  migrateGoalLifecycle(db);
   return db;
 }
 

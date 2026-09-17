@@ -6,8 +6,8 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 
 - `/goal [name] [--repo path]` — inspect, attach, reactivate, or rename the current goal.
 - `/goals` — list all registered goals. `*` marks the current cmux workspace.
-- `/goal-park` — park the current goal without stopping Pi or deleting either workspace.
-- `/goal-resume [name-or-id]` — switch to a parked/active goal; without an argument it opens a selector.
+- `/goal-park` — wait for Pi to settle, confirm process termination, save the session and goal, then close this cmux workspace. Files, jj workspace, plans, and Pi history remain.
+- `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector.
 - `/goal-done` — confirm completion and clear the goal's native status.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
 - `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
@@ -17,6 +17,18 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-plan todos` — project a compact phase/task view into cmux and open its native todo pane.
 
 `--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
+
+## Parking and resuming
+
+Closing is termination, not suspension. Parking always asks for confirmation: the supervisor can report its running-job count, but cannot rule out Pi `!` commands or jobs in sibling terminals. Cancel leaves the goal and processes unchanged. The command refuses ephemeral/missing session files and busy or changed sessions. A non-model checkpoint preserves the active session branch; the file is validated and flushed, then SQLite records the parked state **before** the close RPC. A failed/uncertain close leaves that saved state recoverable; it does not claim the workspace disappeared.
+
+Resume checks all cmux windows before launching. An existing target is selected, not replaced or duplicated. Otherwise it validates the saved session header and jj workspace, asks for creation confirmation, and creates Pi/Fish panes atomically. It never switches the caller's Pi session, closes its panes, creates a jj workspace, or deletes anything. Other goals becoming logically parked through the single-active invariant does **not** close them.
+
+SQLite tracks live Pi process ownership through reload and shutdown. Recreation waits for the recorded process to actually exit; PID reuse or uncertain liveness fails closed. Startup rejects a second owner before allowing tools, and binds the new workspace before projecting its plans/todos. Legacy goals without a saved file path can resolve their exact session ID in the recorded cwd's default Pi session directory; custom locations must first be recorded by reopening that session and reloading.
+
+Concurrent resumes use a transactional claim and cmux's durable `operation_id` (`workspace.task_create.v1` is required). A transport failure retains the same operation ID for retry, rather than guessing whether creation occurred. Only an explicit native `already_completed` result allows a fresh attempt with confirmed `--recover`; it cannot bypass a live owner or an in-flight request. A slow or failed Pi startup may leave an open terminal to inspect rather than automatically starting another Pi.
+
+Regression tests mock cmux closure/recreation and cover ordering, cancellation, failures, ownership, startup races, session preservation, and caller preservation. No live workspace close/recreation was performed during implementation. Reload Pi to install the new command handlers; the current workspace is not closed by reload.
 
 ## Durable progress
 
@@ -67,9 +79,9 @@ All workflow state is stored in one user-level SQLite database:
 ~/.local/state/pi-workflow/workflow.db
 ```
 
-Schema version 4 adds `goal_plans`, `goal_plan_phases`, `goal_task_phases`, and `goal_plan_revisions` alongside `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events`. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
+Schema version 5 adds saved session-file references, `goal_runtimes`, and `goal_resume_claims`. Version 4 added `goal_plans`, `goal_plan_phases`, `goal_task_phases`, and `goal_plan_revisions` alongside `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events`. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
 
-Records contain bounded user-visible plans/progress, revision source references, and structured identifiers: goal name/status, objective, current/next steps, blocker, checklist outcomes, decisions, repository and jj workspace/change IDs, Pi session ID, cmux workspace/surface IDs, ancestry, timestamps, and external-run references. Legacy per-goal JSON and per-workspace JSONL event files are imported transactionally and removed after successful migration.
+Records contain bounded user-visible plans/progress, revision source references, and structured identifiers: goal name/status, objective, current/next steps, blocker, checklist outcomes, decisions, repository and jj workspace/change IDs, Pi session ID/file, runtime PID, resume operation ID, cmux workspace/surface IDs, ancestry, timestamps, and external-run references. Legacy per-goal JSON and per-workspace JSONL event files are imported transactionally and removed after successful migration.
 
 The environment variable `PI_WORKFLOW_STATE_DIR` overrides the state root for tests. `PI_GOAL_ID` binds a newly launched Pi process to the pre-created goal record.
 
@@ -83,6 +95,6 @@ The extension connects directly to `CMUX_SOCKET_PATH` using cmux's newline-delim
 - Independent versus stacked ancestry is shown in that confirmation.
 - Pi and Fish surfaces are created atomically from one cmux layout, avoiding a follow-up split readiness race. A failed cmux launch never deletes the jj workspace; the goal is retained with `error` status for manual recovery.
 - At most one goal can be active globally; SQLite enforces the invariant even across concurrent Pi sessions.
-- Parking and completion do not terminate processes or delete work.
+- Explicit parking saves and closes after confirmation; completion and transactional parking of other goals are logical only. None deletes files or saved history.
 - Deletion is separately confirmed and fail-closed. It only accepts completed, non-current, forked goals under `PI_GOAL_WORKSPACES_DIR`; rejects open cmux workspaces, symlinked paths, and nonempty jj changes; then forgets the jj workspace, removes its directory, and transactionally deletes the registry record and dependent progress/run data.
 - The extension does not create PRs, push changes, or merge anything.

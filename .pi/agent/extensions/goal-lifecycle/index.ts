@@ -9,6 +9,8 @@ import {
   type CmuxTransport,
 } from "../../lib/cmux-rpc.js";
 import { registerGoalProgress } from "./progress.js";
+import { claimGoalRuntime } from "./lifecycle-state.js";
+import { listOpenGoalWorkspaces, parkGoalWorkspace, resumeGoalWorkspace } from "./workspace-lifecycle.js";
 import {
   deleteDoneGoal,
   deriveWorkspaceDestination,
@@ -214,7 +216,7 @@ function currentSessionId(ctx: ExtensionContext): string | undefined {
   return firstString(ctx.sessionManager.getSessionId(), 128) || firstString(process.env.PI_SESSION_ID, 128);
 }
 
-function currentGoal(ctx: ExtensionContext): GoalRecord | null {
+function resolveCurrentGoal(ctx: ExtensionContext): GoalRecord | null {
   return goalForContext(
     firstString(process.env.PI_GOAL_ID, 128),
     firstString(process.env.CMUX_WORKSPACE_ID, 128),
@@ -255,7 +257,10 @@ async function showGoalStatus(cmux: CmuxTransport, goal: GoalRecord): Promise<vo
 }
 
 async function showAllGoalStatuses(cmux: CmuxTransport, ctx: ExtensionContext): Promise<void> {
-  const goals = listGoals().filter((goal) => !goal.cmux.workspaceId.startsWith("pending-"));
+  let openIds: Set<string>;
+  try { openIds = new Set((await listOpenGoalWorkspaces(cmux)).map((workspace) => workspace.workspace_id.toLowerCase())); }
+  catch { ctx.ui.notify("Goal state was saved, but cmux workspace inventory failed", "warning"); return; }
+  const goals = listGoals().filter((goal) => openIds.has(goal.cmux.workspaceId.toLowerCase()));
   const results = await Promise.allSettled(goals.map((goal) => showGoalStatus(cmux, goal)));
   const failures = results.filter((result) => result.status === "rejected");
   if (failures.length) ctx.ui.notify(`Goal state was saved, but ${failures.length} cmux status update${failures.length === 1 ? "" : "s"} failed`, "warning");
@@ -282,11 +287,16 @@ interface GoalLifecycleDependencies {
 
 export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: GoalLifecycleDependencies = {}): void {
   const cmux = dependencies.cmux || new DirectCmuxTransport();
-  registerGoalProgress(pi, cmux, currentGoal);
+  let denied = false;
+  let closing = false;
+  let lifecycleBusy = false;
+  const currentGoal = (ctx: ExtensionContext) => denied || closing ? null : resolveCurrentGoal(ctx);
+  pi.on("tool_call", () => denied || closing ? { block: true, reason: "Goal runtime is unavailable or closing" } : undefined);
 
   pi.registerCommand("goal", {
     description: "Show, attach, or rename the current goal. Usage: /goal [name] [--repo path]",
     handler: async (args, ctx) => {
+      if (denied || closing) return;
       let parsed: ParsedGoalArgs;
       try {
         parsed = parseGoalArgs(args);
@@ -328,6 +338,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           },
           pi: {
             sessionId: currentSessionId(ctx),
+            sessionFile: ctx.sessionManager.getSessionFile?.(),
             cwd: ctx.cwd,
           },
           cmux: {
@@ -336,7 +347,11 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           },
           externalRuns: existing?.externalRuns || [],
         };
+        if (existing && goal.pi.sessionId) claimGoalRuntime(goal.id, goal.pi.sessionId, workspaceId, process.env.PI_GOAL_RESUME_TOKEN);
         writeGoal(goal);
+        if (goal.pi.sessionId) {
+          if (!existing) claimGoalRuntime(goal.id, goal.pi.sessionId, workspaceId, process.env.PI_GOAL_RESUME_TOKEN);
+        }
         await Promise.all([showAllGoalStatuses(cmux, ctx), renameCmuxWorkspace(cmux, goal)]);
         ctx.ui.notify(`${existing ? "Updated" : "Attached"} goal: ${goal.name}`, "info");
       } catch (error) {
@@ -359,17 +374,18 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   });
 
   pi.registerCommand("goal-park", {
-    description: "Park the current goal while retaining its Pi, jj, and cmux workspace",
+    description: "Save the current goal and close its cmux workspace, confirming process termination where needed",
     handler: async (_args, ctx) => {
       const goal = currentGoal(ctx);
       if (!goal) {
         ctx.ui.notify("No goal is attached to this workspace", "error");
         return;
       }
-      const parked = updateGoal(goal.id, (current) => withUpdate(current, { status: "parked" }));
-      if (!parked) return;
-      await showGoalStatus(cmux, parked);
-      ctx.ui.notify(`Parked goal: ${parked.name}`, "info");
+      if (lifecycleBusy) { ctx.ui.notify("A goal lifecycle command is already running", "warning"); return; }
+      lifecycleBusy = true;
+      try { await parkGoalWorkspace(pi, cmux, ctx, goal, () => { closing = true; }); }
+      catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+      finally { lifecycleBusy = false; closing = false; }
     },
   });
 
@@ -511,8 +527,9 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   });
 
   pi.registerCommand("goal-resume", {
-    description: "Switch to a registered goal. Usage: /goal-resume [name-or-id]",
+    description: "Select or separately recreate a goal. Usage: /goal-resume [name-or-id] [--recover]",
     handler: async (args, ctx) => {
+      if (denied || closing || lifecycleBusy) return;
       const goals = listGoals();
       const selected = currentGoal(ctx);
       const eligible = goals.filter((goal) => goal.id !== selected?.id);
@@ -521,7 +538,8 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         return;
       }
       let target: GoalRecord | null = null;
-      const selector = args.trim();
+      const recover = /(?:^|\s)--recover$/.test(args.trim());
+      const selector = (recover ? args.trim().replace(/(?:^|\s)--recover$/, "") : args).trim();
       if (selector) target = findGoal(selector, eligible);
       else {
         const labels = eligible.map((goal) => `[${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`);
@@ -538,14 +556,19 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         if (!reopen) return;
       }
 
+      lifecycleBusy = true;
       try {
-        await cmux.rpc("workspace.select", { workspace_id: target.cmux.workspaceId });
+        const active = await resumeGoalWorkspace(cmux, ctx, target, async () => {
+          const snapshot = await inspectJj(pi, target!.jj.workspaceRoot);
+          if (fs.realpathSync(snapshot.workspaceRoot) !== fs.realpathSync(target!.jj.workspaceRoot)
+            || fs.realpathSync(snapshot.repositoryRoot) !== fs.realpathSync(target!.repositoryRoot)) {
+            throw new Error("Saved jj workspace identity changed; refusing to resume");
+          }
+        }, recover);
+        if (active) await showAllGoalStatuses(cmux, ctx);
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-        return;
-      }
-      const active = updateGoal(target.id, (goal) => withUpdate(goal, { status: "active" }));
-      if (active) await showAllGoalStatuses(cmux, ctx);
+      } finally { lifecycleBusy = false; }
     },
   });
 
@@ -706,15 +729,24 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     const sessionId = currentSessionId(ctx);
     const surfaceId = firstString(process.env.CMUX_SURFACE_ID, 128);
     const workspaceId = firstString(process.env.CMUX_WORKSPACE_ID, 128);
-    const updated = updateGoal(goal.id, (current) => withUpdate(current, {
-      pi: { sessionId, cwd: ctx.cwd },
-      cmux: {
-        workspaceId: workspaceId || current.cmux.workspaceId,
-        ...(surfaceId ? { surfaceId } : current.cmux.surfaceId ? { surfaceId: current.cmux.surfaceId } : {}),
-      },
-    }));
+    if (!sessionId || !workspaceId) return;
+    let updated: GoalRecord | null;
+    try {
+      claimGoalRuntime(goal.id, sessionId, workspaceId, process.env.PI_GOAL_RESUME_TOKEN);
+      updated = updateGoal(goal.id, (current) => withUpdate(current, {
+        pi: { sessionId, sessionFile: ctx.sessionManager.getSessionFile?.(), cwd: ctx.cwd },
+        cmux: { workspaceId, ...(surfaceId ? { surfaceId } : {}) },
+      }));
+    } catch (error) {
+      denied = true;
+      ctx.ui.notify(`Refusing unsafe goal runtime: ${error instanceof Error ? error.message : String(error)}`, "error");
+      ctx.shutdown();
+      return;
+    }
     if (updated) await showGoalStatus(cmux, await refreshGoalJj(pi, updated));
   });
+  // Bind the recreated workspace before refreshing its todos and generated plan views.
+  registerGoalProgress(pi, cmux, currentGoal);
 }
 
 export {

@@ -836,12 +836,19 @@ function parseJobsCommand(args: string): { action: string; id?: string; lines?: 
 
 export default function supervisedBashExtension(pi: ExtensionAPI) {
   const manager = new JobManager(pi);
+  const unsubscribeJobQuery = pi.events.on("supervised-bash:query-running", (data: unknown) => {
+    const request = data as { reply?: (count: number) => void } | undefined;
+    request?.reply?.(manager.running().length);
+  });
 
   pi.on("session_start", (_event, ctx) => {
     sweepExpiredCache();
     manager.setContext(ctx);
   });
-  pi.on("session_shutdown", (event) => manager.shutdown(event.reason));
+  pi.on("session_shutdown", async (event) => {
+    unsubscribeJobQuery();
+    await manager.shutdown(event.reason);
+  });
   pi.on("context", (event) => {
     const now = Date.now();
     const seenJobs = new Set<string>();

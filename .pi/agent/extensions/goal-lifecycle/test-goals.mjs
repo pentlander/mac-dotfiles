@@ -21,6 +21,8 @@ const registry = await jiti.import("./registry.ts");
 const progressHelpers = await jiti.import("./progress.ts");
 const planHelpers = await jiti.import("./plans.ts");
 const planView = await jiti.import("./plan-view.ts");
+const lifecycle = await jiti.import("./workspace-lifecycle.ts");
+const lifecycleState = await jiti.import("./lifecycle-state.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
 const planMode = await jiti.import("../plan-mode/index.ts", { default: true });
 const cmuxHelpers = await jiti.import("../../lib/cmux-rpc.ts");
@@ -34,6 +36,7 @@ function fixture(options = {}) {
     CMUX_WORKSPACE_ID: process.env.CMUX_WORKSPACE_ID,
     CMUX_SURFACE_ID: process.env.CMUX_SURFACE_ID,
     PI_GOAL_ID: process.env.PI_GOAL_ID,
+    PI_GOAL_RESUME_TOKEN: process.env.PI_GOAL_RESUME_TOKEN,
     PI_GOAL_WORKSPACES_DIR: process.env.PI_GOAL_WORKSPACES_DIR,
   };
   Object.assign(process.env, {
@@ -43,6 +46,9 @@ function fixture(options = {}) {
     CMUX_SURFACE_ID: "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
   });
   delete process.env.PI_GOAL_ID;
+  delete process.env.PI_GOAL_RESUME_TOKEN;
+  const sessionFile = path.join(root, "saved-session.jsonl");
+  fs.writeFileSync(sessionFile, JSON.stringify({ type: "session", id: "session-test", cwd: repository }) + "\n");
 
   const commands = new Map();
   const tools = new Map();
@@ -51,10 +57,14 @@ function fixture(options = {}) {
   const cmuxCalls = [];
   const notifications = [];
   const confirms = [];
+  const confirmPrompts = [];
+  const effects = [];
   const selections = [];
   const inputs = [];
   let activeTools = ["read", "bash", "write", "edit", "goal_plan", "goal_progress"];
   const pi = {
+    events: { emit(name, request) { if (name === "supervised-bash:query-running" && options.jobService !== false) request.reply(options.runningJobs ?? 0); } },
+    appendEntry(type, data) { effects.push(type); fs.appendFileSync(sessionFile, JSON.stringify({ type: "custom", customType: type, data }) + "\n"); },
     registerCommand(name, definition) { commands.set(name, definition); },
     registerTool(definition) { tools.set(definition.name, definition); },
     registerFlag() {}, registerShortcut() {}, getFlag() { return false; },
@@ -102,7 +112,10 @@ function fixture(options = {}) {
   const cmux = {
     async rpc(method, params = {}) {
       cmuxCalls.push({ kind: "rpc", method, params });
-      if (method === "surface.list") return { surfaces: [
+      const overridden = await options.rpc?.(method, params);
+      if (overridden !== undefined) return overridden;
+      if (method === "system.capabilities") return { capabilities: ["workspace.task_create.v1"] };
+      if (method === "surface.list") return { surfaces: options.surfaces ?? [
         { id: "terminal", type: "terminal", pane_id: "terminal-pane" },
         ...[...viewSurfaces.values()].map((id) => ({ id, type: "markdown", pane_id: `pane-${id}` })),
       ] };
@@ -120,7 +133,7 @@ function fixture(options = {}) {
       }
       if (method === "window.list") return { windows: [] };
       if (method === "workspace.list") {
-        return { workspaces: options.openWorkspaceId ? [{ id: options.openWorkspaceId }] : [] };
+        return { workspaces: [{ id: process.env.CMUX_WORKSPACE_ID }, ...(options.openWorkspaceId ? [{ id: options.openWorkspaceId }] : [])] };
       }
       return {};
     },
@@ -133,8 +146,13 @@ function fixture(options = {}) {
   extension(pi, { cmux });
   const ctx = {
     cwd: repository,
+    async waitForIdle() { effects.push("idle"); await options.waitForIdle?.(); },
+    isIdle: () => !options.busy,
+    hasPendingMessages: () => !!options.pending,
+    shutdown() { effects.push("shutdown"); },
     sessionManager: {
       getSessionId: () => "session-test",
+      getSessionFile: () => sessionFile,
       getLeafId: () => "assistant-entry",
       getBranch: () => [
         { id: "approval-entry", type: "message", message: { role: "user", content: "The plan looks good" } },
@@ -145,7 +163,7 @@ function fixture(options = {}) {
     ui: {
       notify(message, level) { notifications.push({ message, level }); },
       setStatus() {},
-      async confirm(...args) { return confirms.length ? confirms.shift() : false; },
+      async confirm(...args) { confirmPrompts.push(args); return confirms.length ? confirms.shift() : false; },
       async select(...args) { return selections.shift(); },
       async input(...args) { return inputs.shift(); },
     },
@@ -159,6 +177,10 @@ function fixture(options = {}) {
     events,
     calls,
     cmuxCalls,
+    cmux,
+    effects,
+    sessionFile,
+    confirmPrompts,
     notifications,
     confirms,
     selections,
@@ -179,6 +201,248 @@ async function attach(app, name = "Pilot goal") {
   assert.equal(goals.length, 1);
   return goals[0];
 }
+
+async function closedTarget(app) {
+  const source = await attach(app);
+  const root = path.join(app.root, "target workspace");
+  fs.mkdirSync(path.join(root, ".jj", "repo"), { recursive: true });
+  const file = path.join(app.root, "target 'session.jsonl");
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "target-session", cwd: root }) + "\n");
+  const target = registry.writeGoal({ ...source, id: "target-goal", name: "Target goal", slug: "target-goal", status: "parked",
+    repositoryRoot: root, jj: { ...source.jj, workspaceRoot: root },
+    pi: { sessionId: "target-session", sessionFile: file, cwd: root },
+    cmux: { workspaceId: "EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE" } });
+  return { source, target };
+}
+
+test("park checkpoints and commits state before closing only its own workspace", async () => {
+  const options = { runningJobs: 2 };
+  const app = fixture(options);
+  try {
+    const goal = await attach(app);
+    progressHelpers.addGoalTask(goal.id, "Retain unfinished work", "agent");
+    options.rpc = async (method, params) => {
+      if (method === "workspace.close") {
+        assert.equal(params.workspace_id, goal.cmux.workspaceId);
+        const saved = registry.readGoal(goal.id);
+        assert.equal(saved.status, "parked");
+        assert.equal(saved.pi.sessionFile, app.sessionFile);
+        assert.match(fs.readFileSync(app.sessionFile, "utf8"), /goal-park-checkpoint/);
+        assert.deepEqual(app.effects, ["idle", "goal-park-checkpoint"]);
+        assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 1);
+        assert.deepEqual(await app.events.get("tool_call")({}, app.ctx), { block: true, reason: "Goal runtime is unavailable or closing" });
+      }
+    };
+    app.confirms.push(true);
+    await app.commands.get("goal-park").handler("", app.ctx);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.close").length, 1);
+    assert.match(app.confirmPrompts[0][1], /2 supervised job/);
+    assert.ok(fs.existsSync(app.repository));
+    assert.throws(() => lifecycleState.assertGoalStopped(goal.id), /live Pi/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("park cancellation preserves state; even an idle single-Pi pane confirms termination", async () => {
+  for (const cancel of [true, false]) {
+    const app = fixture(cancel ? { runningJobs: 1 } : { surfaces: [{ id: "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB", type: "terminal" }] });
+    try {
+      const goal = await attach(app);
+      app.confirms.push(!cancel);
+      await app.commands.get("goal-park").handler("", app.ctx);
+      assert.equal(registry.readGoal(goal.id).status, cancel ? "active" : "parked");
+      assert.equal(app.cmuxCalls.some((call) => call.method === "workspace.close"), !cancel);
+      assert.equal(app.confirmPrompts.length, 1);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("park fails safely on busy sessions, unsaved sessions, wrong identity, and close errors", async () => {
+  for (const failure of ["busy", "unsaved", "identity", "close"]) {
+    const options = { busy: failure === "busy" };
+    const app = fixture(options);
+    try {
+      const goal = await attach(app);
+      if (failure === "unsaved") app.ctx.sessionManager.getSessionFile = () => undefined;
+      if (failure === "identity") app.ctx.sessionManager.getSessionId = () => "different-session";
+      if (failure === "close") options.rpc = async (method) => { if (method === "workspace.close") throw new Error("protected: pinned workspace"); };
+      app.confirms.push(true);
+      await app.commands.get("goal-park").handler("", app.ctx);
+      assert.ok(app.notifications.some((notice) => notice.level === "error"), failure);
+      assert.equal(registry.readGoal(goal.id).status, failure === "close" ? "parked" : "active");
+      assert.equal(app.cmuxCalls.some((call) => call.method === "workspace.close"), failure === "close");
+      assert.equal(await app.events.get("tool_call")({}, app.ctx), undefined, "failed close releases tool guard");
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("closed-goal resume preserves caller, saved session, jj files, progress, and creates atomic panes", async () => {
+  const app = fixture();
+  try {
+    const { source, target } = await closedTarget(app);
+    progressHelpers.addGoalTask(target.id, "Still unfinished", "agent");
+    const beforeSession = fs.readFileSync(target.pi.sessionFile, "utf8");
+    app.confirms.push(true);
+    await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    const creation = app.cmuxCalls.find((call) => call.method === "workspace.create");
+    assert.ok(creation, JSON.stringify(app.notifications));
+    assert.equal(creation.params.layout.split, 2 / 3);
+    const panes = creation.params.layout.children;
+    assert.match(panes[0].pane.surfaces[0].command, /exec pi --session /);
+    assert.ok(panes[0].pane.surfaces[0].command.includes("'\"'\"'"), "session path is shell quoted");
+    assert.match(panes[1].pane.surfaces[0].command, /exec fish -l/);
+    assert.equal(creation.params.workspace_env.PI_GOAL_ID, target.id);
+    assert.equal(creation.params.operation_id, creation.params.workspace_env.PI_GOAL_RESUME_TOKEN);
+    assert.equal(creation.params.working_directory, target.jj.workspaceRoot);
+    assert.equal(registry.readGoal(source.id).cmux.workspaceId, source.cmux.workspaceId);
+    assert.equal(registry.readGoal(source.id).status, "parked", "parking another goal remains logical, not physical closure");
+    const resumed = registry.readGoal(target.id);
+    assert.equal(resumed.pi.sessionId, target.pi.sessionId);
+    assert.equal(resumed.pi.sessionFile, target.pi.sessionFile);
+    assert.equal(resumed.status, "active");
+    assert.notEqual(resumed.cmux.workspaceId, source.cmux.workspaceId);
+    assert.equal(progressHelpers.readGoalProgress(target.id).tasks[0].text, "Still unfinished");
+    assert.equal(fs.readFileSync(target.pi.sessionFile, "utf8"), beforeSession);
+    assert.ok(!app.cmuxCalls.some((call) => call.method === "workspace.close"));
+    assert.ok(!app.calls.some((call) => call.args.includes("add") || call.args.includes("forget")));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("resume validates missing references, live runtimes, capabilities, cancellation, and malformed inventory", async () => {
+  for (const failure of ["missing-session", "mismatched-session", "missing-workspace", "runtime", "capabilities", "cancel", "inventory"]) {
+    const options = {};
+    const app = fixture(options);
+    try {
+      const { source, target } = await closedTarget(app);
+      if (failure === "missing-session") fs.unlinkSync(target.pi.sessionFile);
+      if (failure === "mismatched-session") fs.writeFileSync(target.pi.sessionFile, '{"type":"session","id":"other"}\n');
+      if (failure === "missing-workspace") fs.rmSync(target.pi.cwd, { recursive: true });
+      if (failure === "runtime") lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, target.cmux.workspaceId);
+      options.rpc = async (method) => {
+        if (failure === "capabilities" && method === "system.capabilities") return { capabilities: [] };
+        if (failure === "inventory" && method === "window.list") return {};
+      };
+      app.confirms.push(failure !== "cancel");
+      await app.commands.get("goal-resume").handler(target.id, app.ctx);
+      assert.ok(!app.cmuxCalls.some((call) => call.method === "workspace.create"), failure);
+      assert.equal(registry.readGoal(source.id).status, "active");
+      assert.equal(registry.readGoal(target.id).status, "parked");
+      if (failure !== "cancel") assert.ok(app.notifications.some((notice) => notice.level === "error"), failure);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("uncertain resume retries use the same operation; exhausted attempts need confirmed recovery", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const { source, target } = await closedTarget(app);
+    let failure = "socket timed out";
+    options.rpc = async (method) => { if (method === "workspace.create" && failure) throw new Error(failure); };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      app.confirms.push(true);
+      await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    }
+    let creates = app.cmuxCalls.filter((call) => call.method === "workspace.create");
+    assert.equal(creates.length, 2);
+    assert.equal(creates[0].params.operation_id, creates[1].params.operation_id);
+    assert.equal(registry.readGoal(source.id).status, "active");
+    failure = "already_completed: workspace.create operation already completed";
+    app.confirms.push(true);
+    await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    failure = undefined;
+    app.confirms.push(true);
+    await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.create").length, 3, "no new launch without recovery approval");
+    app.confirms.push(true);
+    await app.commands.get("goal-resume").handler(`${target.id} --recover`, app.ctx);
+    creates = app.cmuxCalls.filter((call) => call.method === "workspace.create");
+    assert.equal(creates.length, 4);
+    assert.notEqual(creates[0].params.operation_id, creates.at(-1).params.operation_id);
+    assert.equal(registry.readGoal(target.id).status, "active");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("runtime and launch claims reject duplicates, survive reload, and acknowledge startup races", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const { source, target } = await closedTarget(app);
+    const token = lifecycleState.reserveGoalResume(target.id);
+    assert.throws(() => lifecycleState.reserveGoalResume(target.id), /in flight/);
+    assert.throws(() => lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, "new-workspace", "wrong-token"), /owns this goal/);
+    assert.throws(() => lifecycleState.claimGoalRuntime(target.id, "wrong-session", "new-workspace", token), /does not match/);
+    lifecycleState.settleGoalResume(target.id, token);
+    options.rpc = async (method, params) => {
+      if (method === "workspace.create") {
+        assert.equal(params.operation_id, token);
+        lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC", token);
+      }
+    };
+    app.confirms.push(true);
+    await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    assert.equal(registry.readGoal(target.id).status, "active");
+    assert.equal(registry.readGoal(source.id).status, "parked");
+    assert.throws(() => lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, "other", undefined, process.pid + 1), /live Pi/);
+    lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC", token);
+    assert.throws(() => lifecycleState.assertGoalStopped(target.id), /live Pi/);
+    const db = openWorkflowDatabase();
+    db.prepare("DELETE FROM goal_runtimes WHERE goal_id = ?").run(target.id);
+    lifecycleState.assertGoalStopped(target.id);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_resume_claims").get().n, 0);
+    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 5);
+    assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
+    db.close();
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("open targets in another window are selected without creation or caller closure", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const { target } = await closedTarget(app);
+    options.rpc = async (method, params) => {
+      if (method === "window.list") return { windows: [{ id: "window-a" }, { id: "window-b" }] };
+      if (method === "workspace.list") return { workspaces: params.window_id === "window-b" ? [{ id: target.cmux.workspaceId.toLowerCase() }] : [] };
+    };
+    await app.commands.get("goal-resume").handler(target.id, app.ctx);
+    const selected = app.cmuxCalls.find((call) => call.method === "workspace.select");
+    assert.equal(selected.params.window_id, "window-b");
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.ok(!app.cmuxCalls.some((call) => ["workspace.create", "workspace.close"].includes(call.method)));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("resumed startup binds identity before projecting progress; duplicates cannot execute tools", async () => {
+  for (const duplicate of [false, true]) {
+    const app = fixture();
+    try {
+      const { target } = await closedTarget(app);
+      progressHelpers.addGoalTask(target.id, "Resume this task", "agent");
+      const token = duplicate ? undefined : lifecycleState.reserveGoalResume(target.id);
+      if (duplicate) lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, target.cmux.workspaceId, undefined, process.ppid);
+      process.env.PI_GOAL_ID = target.id;
+      process.env.CMUX_WORKSPACE_ID = "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC";
+      if (token) process.env.PI_GOAL_RESUME_TOKEN = token;
+      app.ctx.cwd = target.pi.cwd;
+      app.ctx.sessionManager.getSessionId = () => target.pi.sessionId;
+      app.ctx.sessionManager.getSessionFile = () => target.pi.sessionFile;
+      app.cmuxCalls.length = 0;
+      await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+      if (duplicate) {
+        assert.ok(app.effects.includes("shutdown"));
+        assert.equal((await app.events.get("tool_call")({}, app.ctx)).block, true);
+        assert.equal(registry.readGoal(target.id).cmux.workspaceId, target.cmux.workspaceId);
+      } else {
+        assert.equal(registry.readGoal(target.id).cmux.workspaceId, process.env.CMUX_WORKSPACE_ID);
+        assert.equal(registry.readGoal(target.id).pi.sessionFile, target.pi.sessionFile);
+        assert.ok(!app.cmuxCalls.some((call) => JSON.stringify(call).includes(target.cmux.workspaceId)), "no projection uses the old closed workspace");
+        assert.ok(app.cmuxCalls.some((call) => JSON.stringify(call).includes(process.env.CMUX_WORKSPACE_ID)));
+        await app.events.get("session_start")({ reason: "reload" }, app.ctx);
+        assert.ok(!app.effects.includes("shutdown"), "the same process may reclaim ownership on reload");
+      }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
 
 test("registry validates, persists atomically, and resolves context", () => {
   const app = fixture();
@@ -226,6 +490,7 @@ test("goal command attaches, renames, parks, and completes without deleting work
     assert.equal(goal.cmux.workspaceId, process.env.CMUX_WORKSPACE_ID);
     assert.ok(app.cmuxCalls.some((call) => call.kind === "rpc" && call.method === "workspace.rename"));
 
+    app.confirms.push(true);
     await app.commands.get("goal-park").handler("", app.ctx);
     goal = registry.readGoal(goal.id);
     assert.equal(goal.status, "parked");
@@ -330,7 +595,7 @@ test("goal attachment remains successful when cmux status projection fails", asy
 });
 
 test("goal-resume parks the current goal and selects the target cmux workspace", async () => {
-  const app = fixture();
+  const app = fixture({ openWorkspaceId: "EEEEEEEE-EEEE-4EEE-8EEE-EEEEEEEEEEEE" });
   try {
     const source = await attach(app);
     const now = new Date().toISOString();

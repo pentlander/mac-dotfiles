@@ -32,6 +32,7 @@ export interface GoalRecord {
   };
   pi: {
     sessionId?: string;
+    sessionFile?: string;
     cwd?: string;
   };
   cmux: {
@@ -90,6 +91,8 @@ export function validateGoal(value: unknown): GoalRecord | null {
 
   const sessionId = boundedString(pi.sessionId, 128);
   const cwd = boundedString(pi.cwd, 4096);
+  const sessionFile = boundedString(pi.sessionFile, 4096);
+  if (sessionFile && !path.isAbsolute(sessionFile)) return null;
   const surfaceId = boundedString(cmux.surfaceId, 128);
   const externalRuns: ExternalRunRef[] = [];
   if (Array.isArray(candidate.externalRuns)) {
@@ -114,7 +117,7 @@ export function validateGoal(value: unknown): GoalRecord | null {
     updatedAt,
     repositoryRoot,
     jj: { workspaceRoot, workspaceName, changeId, commitId, ancestry },
-    pi: { ...(sessionId ? { sessionId } : {}), ...(cwd ? { cwd } : {}) },
+    pi: { ...(sessionId ? { sessionId } : {}), ...(sessionFile ? { sessionFile } : {}), ...(cwd ? { cwd } : {}) },
     cmux: { workspaceId, ...(surfaceId ? { surfaceId } : {}) },
     externalRuns,
   };
@@ -156,6 +159,7 @@ function goalFromRow(db: DatabaseSync, row: GoalRow): GoalRecord | null {
     },
     pi: {
       sessionId: nullableStringColumn(row, "pi_session_id"),
+      sessionFile: nullableStringColumn(row, "pi_session_file"),
       cwd: nullableStringColumn(row, "pi_cwd"),
     },
     cmux: {
@@ -180,8 +184,8 @@ function writeGoalToDatabase(db: DatabaseSync, goal: GoalRecord): void {
     INSERT INTO goals (
       id, name, slug, status, created_at, updated_at, repository_root,
       jj_workspace_root, jj_workspace_name, jj_change_id, jj_commit_id, jj_ancestry,
-      pi_session_id, pi_cwd, cmux_workspace_id, cmux_surface_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      pi_session_id, pi_session_file, pi_cwd, cmux_workspace_id, cmux_surface_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       slug = excluded.slug,
@@ -194,13 +198,14 @@ function writeGoalToDatabase(db: DatabaseSync, goal: GoalRecord): void {
       jj_commit_id = excluded.jj_commit_id,
       jj_ancestry = excluded.jj_ancestry,
       pi_session_id = excluded.pi_session_id,
+      pi_session_file = excluded.pi_session_file,
       pi_cwd = excluded.pi_cwd,
       cmux_workspace_id = excluded.cmux_workspace_id,
       cmux_surface_id = excluded.cmux_surface_id
   `).run(
     goal.id, goal.name, goal.slug, goal.status, goal.createdAt, goal.updatedAt, goal.repositoryRoot,
     goal.jj.workspaceRoot, goal.jj.workspaceName, goal.jj.changeId, goal.jj.commitId, goal.jj.ancestry,
-    goal.pi.sessionId || null, goal.pi.cwd || null, goal.cmux.workspaceId, goal.cmux.surfaceId || null,
+    goal.pi.sessionId || null, goal.pi.sessionFile || null, goal.pi.cwd || null, goal.cmux.workspaceId, goal.cmux.surfaceId || null,
   );
   db.prepare("DELETE FROM goal_external_runs WHERE goal_id = ?").run(goal.id);
   const insertRun = db.prepare(`
