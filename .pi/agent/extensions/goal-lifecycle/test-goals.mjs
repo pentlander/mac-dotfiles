@@ -791,6 +791,130 @@ test("durable goal progress tracks done, current, next, blockers, and decisions"
   }
 });
 
+test("bulk task creation preserves order and existing tasks with one projection refresh", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const tool = app.tools.get("goal_progress");
+    app.cmuxCalls.length = 0;
+    const result = await tool.execute("bulk", { action: "add_tasks", tasks: [
+      { text: "  First   task  " }, { text: "Second task" },
+    ] }, undefined, undefined, app.ctx);
+    let progress = progressHelpers.readGoalProgress(goal.id);
+    assert.deepEqual(progress.tasks.map((task) => [task.position, task.text, task.state, task.origin]), [
+      [0, "First task", "pending", "agent"], [1, "Second task", "pending", "agent"],
+    ]);
+    assert.equal(new Set(progress.tasks.map((task) => task.id)).size, 2);
+    assert.equal(progress.tasks[0].createdAt, progress.tasks[1].createdAt);
+    assert.equal(progress.nextAction, "First task");
+    assert.equal(result.details.taskCount, 2);
+    assert.match(result.content[0].text, /Second task/);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.todo.list").length, 1);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.todo.set").length, 1);
+
+    progress = progressHelpers.addGoalTask(goal.id, "Existing user task", "user");
+    const existing = progress.tasks;
+    progressHelpers.updateGoalTask(goal.id, "1", "in_progress");
+    progress = progressHelpers.addGoalTasks(goal.id, [{ text: "Fourth task" }, { text: "Fifth task" }], "agent");
+    assert.deepEqual(progress.tasks.slice(1, 3), existing.slice(1));
+    assert.equal(progress.tasks[0].id, existing[0].id);
+    assert.equal(progress.currentStep, "First task");
+    assert.equal(progress.nextAction, "Second task");
+    assert.deepEqual(progress.tasks.map((task) => task.position), [0, 1, 2, 3, 4]);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("bulk task phase defaults support per-item phases, revisions, and unassigned overrides", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    const other = changePlan(draftPlan(goal.id), { action: "update", content: { risks: "Recorded risk" } });
+    await app.tools.get("goal_progress").execute("bulk", {
+      action: "add_tasks", phaseId: plan.phases[0].id, planRevision: plan.revision,
+      tasks: [
+        { text: "Default phase" },
+        { text: "Another phase", phaseId: plan.phases[1].id },
+        { text: "Unassigned task", phaseId: "" },
+        { text: "Another plan", phaseId: other.phases[0].id, planRevision: other.revision },
+      ],
+    }, undefined, undefined, app.ctx);
+    const progress = progressHelpers.readGoalProgress(goal.id);
+    assert.deepEqual(progress.tasks.map((task) => task.phaseId), [plan.phases[0].id, plan.phases[1].id, undefined, other.phases[0].id]);
+    assert.deepEqual(planHelpers.readGoalPlans(goal.id).map((item) => item.revision), [plan.revision, other.revision]);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("invalid bulk phase links roll back tasks, links, and summary without projection", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Verified completion" } });
+    const foreignGoal = registry.writeGoal({ ...goal, id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", name: "Other goal", status: "parked",
+      cmux: { ...goal.cmux, workspaceId: "ffffffff-ffff-4fff-8fff-ffffffffffff" }, pi: { ...goal.pi, sessionId: "foreign-session" },
+      jj: { ...goal.jj, workspaceRoot: path.join(app.root, "foreign-workspace") } });
+    const foreign = draftPlan(foreignGoal.id);
+    const baseline = progressHelpers.readGoalProgress(goal.id);
+    const valid = { text: "Must roll back", phaseId: plan.phases[1].id, planRevision: plan.revision };
+    const cases = [
+      [{ text: "Stale", phaseId: plan.phases[1].id, planRevision: 1 }, /revision conflict/],
+      [{ text: "Missing revision", phaseId: plan.phases[1].id }, /revision conflict/],
+      [{ text: "Unknown", phaseId: "missing", planRevision: plan.revision }, /full phase ID/],
+      [{ text: "Wrong goal", phaseId: foreign.phases[0].id, planRevision: foreign.revision }, /full phase ID/],
+      [{ text: "Completed", phaseId: plan.phases[0].id, planRevision: plan.revision }, /Reopen/],
+    ];
+    app.cmuxCalls.length = 0;
+    for (const [invalid, expected] of cases) {
+      await assert.rejects(app.tools.get("goal_progress").execute("bulk", {
+        action: "add_tasks", tasks: [valid, invalid],
+      }, undefined, undefined, app.ctx), expected);
+      assert.deepEqual(progressHelpers.readGoalProgress(goal.id), baseline);
+      const db = openWorkflowDatabase();
+      try { assert.equal(db.prepare("SELECT count(*) AS n FROM goal_task_phases WHERE goal_id = ?").get(goal.id).n, 0); }
+      finally { db.close(); }
+    }
+    assert.equal(app.cmuxCalls.length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("bulk input and total checklist bounds are enforced without partial writes", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const baseline = progressHelpers.readGoalProgress(goal.id);
+    const invalidBatches = [undefined, [], Array.from({ length: 51 }, () => ({ text: "Task" })),
+      [{ text: "Valid" }, {}], [{ text: "Valid" }, { text: " " }],
+      [{ text: "Valid" }, { text: "🙂".repeat(61) }], [{ text: "Valid" }, { text: "Bad\u0000control" }],
+      [{ text: "Valid", phaseId: 1 }], [{ text: "Valid", planRevision: 0 }]];
+    for (const tasks of invalidBatches) {
+      assert.throws(() => progressHelpers.addGoalTasks(goal.id, tasks, "agent"));
+      assert.deepEqual(progressHelpers.readGoalProgress(goal.id), baseline);
+    }
+    await assert.rejects(app.tools.get("goal_progress").execute("bulk", { action: "add_tasks" }, undefined, undefined, app.ctx), /requires tasks/);
+    let progress = progressHelpers.addGoalTasks(goal.id, Array.from({ length: 49 }, (_, index) => ({ text: index === 0 ? "🙂".repeat(60) : `Task ${index}` })), "agent");
+    assert.throws(() => progressHelpers.addGoalTasks(goal.id, [{ text: "Overflow one" }, { text: "Overflow two" }], "agent"), /at most 50/);
+    assert.deepEqual(progressHelpers.readGoalProgress(goal.id), progress);
+    progress = progressHelpers.addGoalTask(goal.id, "Last task", "user");
+    assert.equal(progress.tasks.length, 50);
+    assert.throws(() => progressHelpers.addGoalTask(goal.id, "Overflow", "agent"), /at most 50/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("bulk creation remains saved when the single cmux refresh fails", async () => {
+  const app = fixture({ rpc: (method) => { if (method === "workspace.todo.set") throw new Error("unavailable"); } });
+  try {
+    const goal = await attach(app);
+    app.cmuxCalls.length = 0;
+    const result = await app.tools.get("goal_progress").execute("bulk", {
+      action: "add_tasks", tasks: [{ text: "One" }, { text: "Two" }],
+    }, undefined, undefined, app.ctx);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 2);
+    assert.match(result.content[0].text, /cmux todo sync failed/);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.todo.set").length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("cmux todo projection preserves todos not owned by the goal", async () => {
   const app = fixture();
   try {

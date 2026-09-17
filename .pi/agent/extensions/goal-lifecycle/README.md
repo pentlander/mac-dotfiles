@@ -34,6 +34,17 @@ Regression tests mock cmux closure/recreation and cover ordering, cancellation, 
 
 The `goal_progress` agent tool maintains a bounded progress ledger for the attached goal. It can update the summary, add decisions, and add, start, complete, reopen, or remove checklist items. Pi is instructed to update it only at meaningful milestones, never after every tool call and never with hidden reasoning, credentials, commands, prompts, or raw output.
 
+Use `add_tasks` to add a checklist in one call:
+
+```json
+{
+  "action": "add_tasks",
+  "tasks": [{ "text": "Implement the change" }, { "text": "Verify regression coverage" }]
+}
+```
+
+The batch accepts 1–50 tasks in input order, subject to the existing 50-task total and 240-byte normalized task-text limits. Optional top-level `phaseId` and `planRevision` apply to the whole batch; each task can override either, with `phaseId: ""` opting out of a default phase. Every linked task requires the matching plan revision. Any invalid task, missing/stale phase link, or capacity failure rolls back **all** additions. Existing tasks and current/next summaries are preserved; an empty summary selects the first new task as next. Success produces one response and one plan-view/todo refresh. A projection failure warns without undoing the committed batch; do not retry the addition just to refresh cmux. `add_task` remains supported and uses the same transactional implementation.
+
 The `context` hook supplies a fresh, non-persisted `goal-working-state` message before each model call, including after mid-run compaction. It contains a bounded progress brief and plan outline, rather than repeatedly appending state to session history. Completed tasks become counts in the brief; `goal_progress show` still returns the entire checklist. Starting or completing a task keeps `current step` and `next action` aligned automatically.
 
 The SQLite ledger is canonical. Phases and tasks are projected to cmux's native todo list with a goal ownership prefix; unrelated user todos are preserved. The view prioritizes unfinished phases and current/open tasks within cmux's 50-item limit. Trimming the projection never deletes SQLite tasks. Socket failures are reported and never cause a CLI fallback.
@@ -48,7 +59,7 @@ The SQLite ledger is canonical. Phases and tasks are projected to cmux's native 
 - Existing-plan writes require `expectedRevision` and a concise `reason`. Transactions reject stale updates. The latest 20 revision snapshots retain source session/entry references; task progress is stored separately, not rolled back by plan reads.
 - Draft creation does not assert approval. Activation requires `approvalEntryId` referencing a user message on the current branch (`latest` resolves to the latest user message). The tool verifies provenance, not the meaning of consent; the agent must only cite actual approval. Scope/phase-definition edits clear approval and return active plans to draft. Separate publishing/destructive permission gates still apply.
 - Completing tasks does not complete phases, plans, or goals. Phase completion requires a visible evidence note and completed linked tasks. Blocked/deferred phases require a reason. Completing a plan requires every phase to be explicitly completed; deferred is not done.
-- `goal_progress add_task` accepts `phaseId` and `planRevision`. `link_task` attaches an existing task or unlinks it with an empty `phaseId`. Use full phase IDs from `goal_plan show`. Cross-plan reassignment requires unlinking first. Existing IDs and unassigned tasks survive migration.
+- `goal_progress add_task` and `add_tasks` accept `phaseId` and `planRevision`. `link_task` attaches an existing task or unlinks it with an empty `phaseId`. Use full phase IDs from `goal_plan show`. Cross-plan reassignment requires unlinking first. Existing IDs and unassigned tasks survive migration.
 - Storage is bounded to 5 plans per goal, 12 phases per plan, 48KB per plan snapshot, and 20 snapshots per plan. Field limits are enforced, including 24KB for detailed Markdown. The plan outline is bounded to 16KiB and includes all non-final plans' phases, even those without tasks. Full constraints and details are available through `show`.
 
 `/plan` remains optional exploration mode, but attached goals use `goal_plan` instead of a temporary Markdown authority. Agent-managed saving happens during normal conversation; no manual save or handoff command is required. Full plan text can be viewed as Markdown, but SQLite is the only editable runtime authority.

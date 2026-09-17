@@ -25,6 +25,12 @@ export interface GoalTask {
   updatedAt: string;
 }
 
+export interface GoalTaskInput {
+  text: string;
+  phaseId?: string;
+  planRevision?: number;
+}
+
 export interface GoalDecision {
   id: string;
   text: string;
@@ -58,6 +64,7 @@ const GoalProgressParams = Type.Object({
     "show",
     "set_summary",
     "add_task",
+    "add_tasks",
     "start_task",
     "complete_task",
     "reopen_task",
@@ -67,9 +74,14 @@ const GoalProgressParams = Type.Object({
     "clear_blocker",
   ] as const, { description: "Progress operation. Defaults to show." })),
   task: Type.Optional(Type.String({ description: "Task number or ID for task state/remove/link operations." })),
-  phaseId: Type.Optional(Type.String({ description: "Full phase ID for add_task/link_task. Empty string unlinks with link_task." })),
-  planRevision: Type.Optional(Type.Integer({ minimum: 1, description: "Expected plan revision, required when linking/unlinking a phase." })),
+  phaseId: Type.Optional(Type.String({ description: "Full phase ID for add_task/link_task, or default for add_tasks. Empty string unlinks with link_task." })),
+  planRevision: Type.Optional(Type.Integer({ minimum: 1, description: "Expected plan revision for phase links; also the default for add_tasks." })),
   text: Type.Optional(Type.String({ description: "Task or decision text." })),
+  tasks: Type.Optional(Type.Array(Type.Object({
+    text: Type.String({ description: "Concise task text, at most 240 normalized UTF-8 bytes." }),
+    phaseId: Type.Optional(Type.String({ description: "Override the batch phaseId; empty string creates an unassigned task." })),
+    planRevision: Type.Optional(Type.Integer({ minimum: 1, description: "Override the batch's expected plan revision." })),
+  }), { minItems: 1, maxItems: MAX_TASKS, description: "Tasks for add_tasks, added atomically in order. Any invalid task or phase link rejects the whole batch." })),
   objective: Type.Optional(Type.String({ description: "Concise goal outcome. Empty string clears it." })),
   currentStep: Type.Optional(Type.String({ description: "Current concrete step. Empty string clears it." })),
   nextAction: Type.Optional(Type.String({ description: "Next concrete action. Empty string clears it." })),
@@ -202,26 +214,45 @@ function resolveTask(progress: GoalProgress, selector: string): GoalTask {
   return matches[0]!;
 }
 
-export function addGoalTask(goalId: string, text: string, origin: GoalTask["origin"], phaseId?: string, planRevision?: number): GoalProgress {
-  const taskText = bounded(text, 240, "task")!;
+export function addGoalTasks(goalId: string, tasks: GoalTaskInput[], origin: GoalTask["origin"], defaults: Pick<GoalTaskInput, "phaseId" | "planRevision"> = {}): GoalProgress {
+  if (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_TASKS) {
+    throw new Error(`add_tasks requires 1–${MAX_TASKS} tasks`);
+  }
+  const inputs = Array.from(tasks, (task) => {
+    if (!task || typeof task.text !== "string") throw new Error("Each task requires text");
+    const phaseId = task.phaseId === undefined ? defaults.phaseId : task.phaseId;
+    const planRevision = task.planRevision === undefined ? defaults.planRevision : task.planRevision;
+    if (phaseId !== undefined && typeof phaseId !== "string") throw new Error("phaseId must be a string");
+    if (planRevision !== undefined && (!Number.isSafeInteger(planRevision) || planRevision < 1)) {
+      throw new Error("planRevision must be a positive integer");
+    }
+    return { text: bounded(task.text, 240, "task")!, phaseId, planRevision };
+  });
   const db = openWorkflowDatabase();
   try {
     return withTransaction(db, () => {
       const current = readProgressFromDatabase(db, goalId);
-      if (current.tasks.length >= MAX_TASKS) throw new Error(`A goal may have at most ${MAX_TASKS} tasks`);
+      if (current.tasks.length + inputs.length > MAX_TASKS) throw new Error(`A goal may have at most ${MAX_TASKS} tasks`);
       const now = new Date().toISOString();
-      const id = randomUUID();
-      db.prepare(`
+      const insert = db.prepare(`
         INSERT INTO goal_tasks(id, goal_id, position, text, state, origin, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
-      `).run(id, goalId, current.tasks.length, taskText, origin, now, now);
-      if (phaseId) linkTaskToPhase(db, goalId, id, phaseId, planRevision);
-      if (!current.currentStep && !current.nextAction) writeSummary(db, { ...current, nextAction: taskText }, now);
+      `);
+      inputs.forEach((task, index) => {
+        const id = randomUUID();
+        insert.run(id, goalId, current.tasks.length + index, task.text, origin, now, now);
+        if (task.phaseId) linkTaskToPhase(db, goalId, id, task.phaseId, task.planRevision);
+      });
+      if (!current.currentStep && !current.nextAction) writeSummary(db, { ...current, nextAction: inputs[0]!.text }, now);
       return readProgressFromDatabase(db, goalId);
     });
   } finally {
     db.close();
   }
+}
+
+export function addGoalTask(goalId: string, text: string, origin: GoalTask["origin"], phaseId?: string, planRevision?: number): GoalProgress {
+  return addGoalTasks(goalId, [{ text, phaseId, planRevision }], origin);
 }
 
 export function assignGoalTaskPhase(goalId: string, selector: string, phaseId: string, planRevision?: number): GoalProgress {
@@ -436,6 +467,10 @@ function executeProgressAction(goal: GoalRecord, params: GoalProgressToolParams,
     });
   }
   if (action === "add_task") return addGoalTask(goal.id, requireText(params.text, "task"), origin, params.phaseId, params.planRevision);
+  if (action === "add_tasks") {
+    if (!Array.isArray(params.tasks)) throw new Error("add_tasks requires tasks");
+    return addGoalTasks(goal.id, params.tasks, origin, params);
+  }
   if (action === "link_task") {
     if (params.phaseId === undefined) throw new Error("link_task requires phaseId (empty string unlinks)");
     return assignGoalTaskPhase(goal.id, requireText(params.task, "task selector"), params.phaseId, params.planRevision);
@@ -459,6 +494,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     promptSnippet: "Track durable goal progress and next actions",
     promptGuidelines: [
       "Use goal_progress at meaningful milestones for an attached goal: establish an agreed objective/checklist, start the current task, record completed outcomes, and keep the next action accurate.",
+      "Use add_tasks to add several checklist items in one atomic operation instead of repeated add_task calls. Optional batch phaseId/planRevision defaults can be overridden per task.",
       "Do not call it for every tool invocation or use it as hidden chain-of-thought storage.",
       "Never store credentials, prompts, commands, raw tool output, speculative completion, or private reasoning. Store only concise user-visible outcomes and decisions.",
       "Do not remove or rewrite user-originated tasks unless the user asks.",
