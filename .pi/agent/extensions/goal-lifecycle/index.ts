@@ -9,6 +9,8 @@ import {
   type CmuxTransport,
 } from "../../lib/cmux-rpc.js";
 import { registerGoalProgress } from "./progress.js";
+import { registerGoalHistory } from "./history-tools.js";
+import { rememberGoalSession } from "./history-store.js";
 import { claimGoalRuntime } from "./lifecycle-state.js";
 import { listOpenGoalWorkspaces, parkGoalWorkspace, resumeGoalWorkspace } from "./workspace-lifecycle.js";
 import {
@@ -352,6 +354,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         if (goal.pi.sessionId) {
           if (!existing) claimGoalRuntime(goal.id, goal.pi.sessionId, workspaceId, process.env.PI_GOAL_RESUME_TOKEN);
         }
+        rememberGoalSession(goal.id, ctx);
         await Promise.all([showAllGoalStatuses(cmux, ctx), renameCmuxWorkspace(cmux, goal)]);
         ctx.ui.notify(`${existing ? "Updated" : "Attached"} goal: ${goal.name}`, "info");
       } catch (error) {
@@ -746,6 +749,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     if (updated) await showGoalStatus(cmux, await refreshGoalJj(pi, updated));
   });
   // Bind the recreated workspace before refreshing its todos and generated plan views.
+  registerGoalHistory(pi, currentGoal);
   registerGoalProgress(pi, cmux, currentGoal);
 }
 

@@ -389,7 +389,7 @@ test("runtime and launch claims reject duplicates, survive reload, and acknowled
     db.prepare("DELETE FROM goal_runtimes WHERE goal_id = ?").run(target.id);
     lifecycleState.assertGoalStopped(target.id);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_resume_claims").get().n, 0);
-    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 5);
+    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 6);
     assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
     db.close();
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
