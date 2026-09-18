@@ -9,6 +9,7 @@ import type { GoalRecord } from "./registry.js";
 import { formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans } from "./plans.js";
 import { openGoalPlanView, refreshGoalPlanViews } from "./plan-view.js";
 import { readGoalFindings } from "./history-store.js";
+import { progressReceipt, projectionWarning } from "./receipts.js";
 
 export type GoalTaskState = "pending" | "in_progress" | "completed";
 
@@ -490,7 +491,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
   pi.registerTool({
     name: "goal_progress",
     label: "Goal progress",
-    description: "Inspect or update the active goal's durable objective, current step, next action, blocker, decisions, and checklist. Progress survives compaction, reloads, parking, and resume and is projected into the goal's cmux workspace todos.",
+    description: "Inspect or update the active goal's durable objective, current step, next action, blocker, decisions, and checklist. Progress survives compaction, reloads, parking, and resume and is projected into the goal's cmux workspace todos. Mutations return compact change receipts; show returns the full ledger.",
     promptSnippet: "Track durable goal progress and next actions",
     promptGuidelines: [
       "Use goal_progress at meaningful milestones for an attached goal: establish an agreed objective/checklist, start the current task, record completed outcomes, and keep the next action accurate.",
@@ -503,11 +504,15 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const goal = resolveGoal(ctx);
       if (!goal) throw new Error("No goal is attached to this workspace. Use /goal first.");
+      const action = params.action || "show";
+      const before = action === "show" ? undefined : readGoalProgress(goal.id);
       const progress = executeProgressAction(goal, params, "agent");
-      const warning = !params.action || params.action === "show" ? "" : await syncAfterMutation(cmux, goal, progress);
+      const warning = before ? await syncAfterMutation(cmux, goal, progress) : "";
       return {
-        content: [{ type: "text", text: `${formatGoalProgress(goal, progress)}${warning}` }],
-        details: { goalId: goal.id, taskCount: progress.tasks.length, action: params.action },
+        content: [{ type: "text", text: before
+          ? `${progressReceipt(action, before, progress)}${projectionWarning(warning)}`
+          : formatGoalProgress(goal, progress) }],
+        details: { goalId: goal.id, taskCount: progress.tasks.length, action, committed: !!before },
       };
     },
   });

@@ -21,6 +21,7 @@ const registry = await jiti.import("./registry.ts");
 const progressHelpers = await jiti.import("./progress.ts");
 const planHelpers = await jiti.import("./plans.ts");
 const planView = await jiti.import("./plan-view.ts");
+const receipts = await jiti.import("./receipts.ts");
 const lifecycle = await jiti.import("./workspace-lifecycle.ts");
 const lifecycleState = await jiti.import("./lifecycle-state.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
@@ -1289,6 +1290,121 @@ test("plan viewer fails visibly without a shell fallback or overwriting symlinks
     fs.symlinkSync(app.root, path.dirname(file));
     await app.commands.get("goal-plan").handler("", app.ctx);
     assert.match(app.notifications.at(-1).message, /not a symlink/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("compact progress receipts retain IDs, implicit changes, removals and full show", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const tool = (params) => app.tools.get("goal_progress").execute("receipt", params, undefined, undefined, app.ctx);
+    const added = await tool({ action: "add_tasks", tasks: [{ text: "One" }, { text: "Two" }, { text: "Three" }] });
+    const tasks = progressHelpers.readGoalProgress(goal.id).tasks;
+    for (const task of tasks) assert.ok(added.content[0].text.includes(task.id));
+    assert.equal(added.details.committed, true);
+    await tool({ action: "start_task", task: tasks[0].id });
+    const started = (await tool({ action: "start_task", task: tasks[1].id })).content[0].text;
+    assert.ok(started.includes(`Updated [ ] One (id ${tasks[0].id}`));
+    assert.ok(started.includes(`Updated [>] Two (id ${tasks[1].id}`));
+    assert.match(started, /currentStep: Two/);
+    assert.doesNotMatch(started, /Three/);
+    const completed = (await tool({ action: "complete_task", task: tasks[1].id })).content[0].text;
+    assert.match(completed, /currentStep: \(cleared\)/);
+    assert.match(completed, /Updated \[x\] Two/);
+    const removed = (await tool({ action: "remove_task", task: tasks[0].id })).content[0].text;
+    assert.ok(removed.includes(`Removed [ ] One (id ${tasks[0].id}`));
+    assert.match(removed, /renumbered; stable IDs are unchanged/);
+    const decision = (await tool({ action: "add_decision", text: "Do not publish without permission" })).content[0].text;
+    assert.match(decision, /Decision [\da-f-]+: Do not publish without permission/);
+    const shown = await tool({ action: "show" });
+    assert.match(shown.content[0].text, /Two/); assert.match(shown.content[0].text, /Three/);
+    assert.match(shown.content[0].text, /Do not publish without permission/);
+    assert.equal(shown.details.committed, false);
+    assert.match((await tool({ action: "clear_blocker" })).content[0].text, /No value changes/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("compact plan receipts preserve full phase IDs, approval changes and changed permissions", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const created = await planTool(app, { action: "create", content: planInput,
+      phases: [{ title: "First", acceptance: "Tests pass" }, { title: "Later", acceptance: "Not forgotten", dependencies: ["1"] }] });
+    let plan = planHelpers.readGoalPlans(goal.id)[0];
+    for (const phase of plan.phases) assert.ok(created.content[0].text.includes(phase.id));
+    assert.match(created.content[0].text, /Draft storage does not authorize/);
+    const active = await planTool(app, { action: "set_state", plan: plan.id, expectedRevision: 1,
+      state: "active", approvalEntryId: "latest", reason: "Actual user approval" });
+    assert.match(active.content[0].text, /Approval source: session-test\/approval-entry/);
+    assert.doesNotMatch(active.content[0].text, /Not forgotten/);
+    const state = await planTool(app, { action: "update_phase", plan: plan.id, expectedRevision: 2, phase: "1",
+      phaseData: { state: "in_progress", note: "Checking tests" }, reason: "Begin first phase" });
+    assert.ok(state.content[0].text.includes(plan.phases[0].id));
+    assert.match(state.content[0].text, /\[in_progress\] First/);
+    assert.match(state.content[0].text, /Note: Checking tests/);
+    const updated = await planTool(app, { action: "update", plan: plan.id, expectedRevision: 3,
+      content: { constraints: "Do not send session data", scope: "Do not delete saved history" }, reason: "Clarified boundaries" });
+    assert.match(updated.content[0].text, /Approval cleared/);
+    assert.match(updated.content[0].text, /constraints: Do not send session data/);
+    assert.match(updated.content[0].text, /scope: Do not delete saved history/);
+    assert.equal(updated.details.state, "draft");
+    assert.equal(updated.details.revision, 4);
+    assert.equal(updated.details.committed, true);
+    const full = await planTool(app, { action: "show", plan: plan.id });
+    assert.match(full.content[0].text, /Not forgotten/);
+    plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.phases[1].state, "pending");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("committed plan receipts survive thrown projection callbacks without false mutation failure", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    planHelpers.registerGoalPlans(app.pi, () => goal, async () => { throw Error("projection unavailable"); });
+    const result = await planTool(app, { action: "create", content: planInput, phases: [{ title: "First", acceptance: "Pass" }] });
+    assert.equal(result.details.committed, true);
+    assert.equal(planHelpers.readGoalPlans(goal.id).length, 1);
+    assert.match(result.content[0].text, /Database change committed; do not repeat the mutation/);
+    assert.match(result.content[0].text, /projection refresh failed/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("routine mutation receipts reduce synthetic long-ledger output by at least 80 percent", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    progressHelpers.addGoalTasks(goal.id, Array.from({ length: 35 }, (_, i) => ({ text: `${i}: ${"Existing task outcome ".repeat(8)}` })), "agent");
+    let before = progressHelpers.readGoalProgress(goal.id);
+    let after = progressHelpers.setGoalProgressSummary(goal.id, { currentStep: "Measure pressure", nextAction: "Verify usage" });
+    let compact = Buffer.byteLength(receipts.progressReceipt("set_summary", before, after));
+    let full = Buffer.byteLength(progressHelpers.formatGoalProgress(goal, after));
+    assert.ok(compact / full < 0.2, `${compact}/${full}`);
+    const progressBytes = { full, receipt: compact };
+    let plan = planHelpers.createGoalPlan(goal.id, { ...planInput, details: "Existing detailed design.\n".repeat(400) },
+      [{ title: "First", acceptance: "Tests pass" }, { title: "Later", acceptance: "Protected scope", dependencies: ["1"] }], planSource);
+    const previous = plan;
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "in_progress" } });
+    compact = Buffer.byteLength(receipts.planReceipt("update_phase", previous, plan, "Start first phase"));
+    full = Buffer.byteLength(planHelpers.formatGoalPlan(plan));
+    assert.ok(compact / full < 0.2, `${compact}/${full}`);
+    console.log(JSON.stringify({ syntheticReceiptBytes: { progress: progressBytes, plan: { full, receipt: compact } } }));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("receipt decision retention and unlinks expose removed state rather than silently losing it", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    let before = progressHelpers.addGoalTask(goal.id, "Linked task", "agent", plan.phases[0].id, plan.revision);
+    let after = progressHelpers.assignGoalTaskPhase(goal.id, before.tasks[0].id, "", plan.revision);
+    assert.match(receipts.progressReceipt("link_task", before, after), /phase unassigned/);
+    before = { ...after, decisions: [{ id: "old-id", text: "No deletion", createdAt: "1" }] };
+    after = { ...after, decisions: [{ id: "new-id", text: "No publishing", createdAt: "2" }] };
+    const receipt = receipts.progressReceipt("add_decision", before, after);
+    assert.match(receipt, /Decision new-id: No publishing/);
+    assert.match(receipt, /Decision removed by retention old-id: No deletion/);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 

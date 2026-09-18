@@ -5,6 +5,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import type { GoalRecord } from "./registry.js";
+import { planReceipt, projectionWarning } from "./receipts.js";
 
 export const PLAN_STATES = ["draft", "active", "deferred", "completed", "superseded"] as const;
 export const PHASE_STATES = ["pending", "in_progress", "blocked", "completed", "deferred"] as const;
@@ -366,7 +367,7 @@ const PlanParams = Type.Object({
 export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: ExtensionContext) => GoalRecord | null, afterMutation: (goal: GoalRecord) => Promise<string>): void {
   pi.registerTool({
     name: "goal_plan", label: "Goal plan",
-    description: "Read and maintain SQLite-backed plans, approach, constraints, success criteria, phases, and bounded revision history. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan.",
+    description: "Read and maintain SQLite-backed plans, approach, constraints, success criteria, phases, and bounded revision history. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan. Mutations return compact change receipts; show reads the full plan.",
     promptSnippet: "Maintain durable goal plans and phases",
     promptGuidelines: [
       "Use goal_plan to persist agreed approaches and unfinished phases during ordinary work, not just flat tasks. Read full plan details before acting when the brief abbreviates constraints.",
@@ -396,6 +397,7 @@ export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: Extension
         return { content: [{ type: "text", text: formatGoalPlan(resolvePlan(plans, params.plan)) }], details: {} };
       }
       const source = { sessionId: ctx.sessionManager.getSessionId(), entryId: ctx.sessionManager.getLeafId() ?? "" };
+      const before = params.action === "create" ? undefined : resolvePlan(plans, params.plan);
       let plan: GoalPlan;
       if (params.action === "create") {
         plan = createGoalPlan(goal.id, params.content ?? {}, (params.phases ?? []).map((phase) => ({
@@ -427,8 +429,13 @@ export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: Extension
         }
         plan = changeGoalPlan(goal.id, params.plan, params.expectedRevision ?? NaN, change, source, params.reason ?? "");
       }
-      const warning = await afterMutation(goal);
-      return { content: [{ type: "text", text: `${formatGoalPlan(plan)}${warning}` }], details: { planId: plan.id, revision: plan.revision } };
+      let warning: string;
+      try { warning = await afterMutation(goal); }
+      catch { warning = "Plan projection refresh failed; inspect the saved plan before any further mutation."; }
+      return {
+        content: [{ type: "text", text: `${planReceipt(params.action, before, plan, params.reason)}${projectionWarning(warning)}` }],
+        details: { planId: plan.id, revision: plan.revision, state: plan.state, committed: true },
+      };
     },
   });
 }
