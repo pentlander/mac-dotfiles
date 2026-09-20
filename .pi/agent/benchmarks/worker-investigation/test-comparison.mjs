@@ -30,6 +30,19 @@ test('independent repro: per-chunk UTF-8 decoding corrupts valid JSON without a 
   assert.equal(corruptedBoundaries, 4);
 });
 
+test('replacement characters can falsely exhaust a raw-byte capture limit', () => {
+  const chunks = [Buffer.from([0xc3]), Buffer.from([0xa9])];
+  const limit = 2;
+  let current = '', overflow = false;
+  for (const chunk of chunks) {
+    if (Buffer.byteLength(current) + chunk.byteLength > limit) { overflow = true; break; }
+    current += chunk.toString('utf-8');
+  }
+  assert.equal(Buffer.concat(chunks).byteLength, limit);
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'é');
+  assert.equal(overflow, true);
+});
+
 test('Haiku false positive: successful stdout is returned intact even when omitted from diagnostic logs', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-capture-check-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -61,6 +74,19 @@ test('Haiku follow-up keeps the identical task and uses a separate one-request a
   assert.equal(followup.limits.modelRequests, 1);
   assert.equal(followup.limits.maxWorstCaseSdkCost, 1);
   assert.match(followup.mode, /dry-run/);
+});
+
+test('Astra effort comparison keeps task/model fixed and uses a fresh three-attempt admission', () => {
+  const script = new URL('./compare.mjs', import.meta.url).pathname;
+  const original = JSON.parse(execFileSync(process.execPath, [script], { encoding: 'utf8' }));
+  const effort = JSON.parse(execFileSync(process.execPath, [script, '--astra-effort'], { encoding: 'utf8' }));
+  assert.equal(effort.sourceHash, original.sourceHash);
+  assert.notEqual(effort.case, original.case);
+  assert.deepEqual(effort.order, ['astra-low', 'astra-medium', 'astra-high']);
+  assert.deepEqual(effort.variants.map(v => v.thinking), ['low', 'medium', 'high']);
+  assert.ok(effort.variants.every(v => v.model === 'gpt-6-astra' && v.provider === 'openai-codex'));
+  assert.equal(effort.limits.modelRequests, 3);
+  assert.match(effort.mode, /dry-run/);
 });
 
 test('comparison price guard includes tiers and full Codex output', () => {
