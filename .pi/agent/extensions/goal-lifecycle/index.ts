@@ -1,4 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -45,6 +47,16 @@ interface ParsedGoalArgs {
 interface ParsedForkArgs {
   name: string;
   ancestry?: Exclude<GoalAncestry, "existing">;
+}
+
+interface ForkOutcome {
+  status: "created" | "cancelled" | "failed";
+  message: string;
+  goalId?: string;
+  workspaceRoot?: string;
+  workspaceId?: string;
+  ancestry?: ParsedForkArgs["ancestry"];
+  recoveryRequired?: boolean;
 }
 
 const STATUS_KEY = "goal";
@@ -575,24 +587,21 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     },
   });
 
-  pi.registerCommand("goal-fork", {
-    description: "Create a confirmed jj + cmux + Pi goal. Usage: /goal-fork [name] [--independent|--stacked]",
-    handler: async (args, ctx) => {
-      const source = currentGoal(ctx);
-      if (!source) {
-        ctx.ui.notify("Attach the current workspace with /goal before creating another goal", "error");
-        return;
-      }
-      let parsed: ParsedForkArgs;
-      try {
-        parsed = parseForkArgs(args);
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-        return;
-      }
+  async function forkGoal(parsed: ParsedForkArgs, ctx: ExtensionContext, signal?: AbortSignal): Promise<ForkOutcome> {
+    const cancelled = (): ForkOutcome => ({ status: "cancelled", message: "Goal fork cancelled; no workspace created." });
+    if (signal?.aborted) return cancelled();
+    if (!ctx.hasUI) return { status: "failed", message: "Goal creation requires interactive confirmation." };
+    if (lifecycleBusy) return { status: "failed", message: "A goal lifecycle command is already running." };
+    const source = currentGoal(ctx);
+    if (!source) return { status: "failed", message: "Attach the current workspace with /goal before creating another goal." };
+    lifecycleBusy = true;
+    let mutationStarted = false;
+    const receipt: Partial<ForkOutcome> = {};
+    try {
       let name = firstString(parsed.name, 80);
-      if (!name) name = firstString(await ctx.ui.input("New goal name", "Short goal name"), 80);
-      if (!name) return;
+      if (parsed.name && !name) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
+      if (!name) name = firstString(await ctx.ui.input("New goal name", "Short goal name", { signal }), 80);
+      if (!name || signal?.aborted) return cancelled();
 
       let ancestry = parsed.ancestry;
       if (!ancestry) {
@@ -600,25 +609,21 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           "Independent — share the current change's parent(s)",
           "Stacked — create on top of the current change",
           "Cancel",
-        ]);
-        if (!choice || choice === "Cancel") return;
+        ], { signal });
+        if (!choice || choice === "Cancel" || signal?.aborted) return cancelled();
         ancestry = choice.startsWith("Stacked") ? "stacked" : "independent";
       }
 
-      let snapshot: JjSnapshot;
-      try {
-        snapshot = await inspectJj(pi, source.jj.workspaceRoot);
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-        return;
-      }
+      if (ancestry !== "stacked" && ancestry !== "independent") throw new Error("Choose independent or stacked ancestry.");
+      const snapshot = await inspectJj(pi, source.jj.workspaceRoot);
+      if (signal?.aborted) return cancelled();
       const id = randomUUID();
       const slug = slugifyGoalName(name);
       const destination = deriveWorkspaceDestination(snapshot.repositoryRoot, slug, id);
       const workspaceName = `goal-${slug}-${id.slice(0, 8)}`.slice(0, 96);
       const ancestryText = ancestry === "stacked"
         ? `stacked on ${snapshot.changeId}`
-        : `independent from ${snapshot.changeId} (sharing its parent)`;
+        : `independent from ${snapshot.changeId} (sharing its parents)`;
       const confirmed = await ctx.ui.confirm(
         "Create goal workspace?",
         [
@@ -627,23 +632,28 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           `jj workspace: ${destination}`,
           "A new cmux workspace will launch one Pi surface and one Fish surface. The current goal will be parked.",
         ].join("\n"),
+        { signal },
       );
-      if (!confirmed) return;
-
-      const addArgs = ["-R", snapshot.workspaceRoot, "workspace", "add", "--name", workspaceName, "--message", name];
-      if (ancestry === "stacked") addArgs.push("--revision", "@");
-      addArgs.push(destination);
-      try {
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
-        const added = await pi.exec("jj", addArgs, { timeout: 60_000 });
-        if (added.code !== 0) {
-          ctx.ui.notify(commandError(added.stderr, "jj workspace creation failed"), "error");
-          return;
-        }
-      } catch (error) {
-        ctx.ui.notify(`jj workspace creation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-        return;
+      if (!confirmed || signal?.aborted) return cancelled();
+      const latest = currentGoal(ctx);
+      if (!latest || latest.id !== source.id || latest.jj.workspaceRoot !== source.jj.workspaceRoot
+        || latest.cmux.workspaceId !== source.cmux.workspaceId || latest.pi.sessionId !== source.pi.sessionId) {
+        throw new Error("Source goal changed while confirming; request a new fork.");
       }
+      const checked = await inspectJj(pi, source.jj.workspaceRoot);
+      if (checked.commitId !== snapshot.commitId || checked.workspaceRoot !== snapshot.workspaceRoot
+        || checked.repositoryRoot !== snapshot.repositoryRoot) throw new Error("Source jj commit changed while confirming; request a new fork.");
+      if (signal?.aborted) return cancelled();
+      // Pin the confirmed commit, not mutable @; workspace add accepts the full parent revset.
+      const revision = ancestry === "stacked" ? snapshot.commitId : `${snapshot.commitId}-`;
+      const addArgs = ["-R", snapshot.workspaceRoot, "workspace", "add", "--name", workspaceName,
+        "--message", name, "--revision", revision, destination];
+      Object.assign(receipt, { goalId: id, workspaceRoot: destination, ancestry });
+      mutationStarted = true;
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      // Let the bounded jj operation settle so cancellation can retain an inspectable outcome.
+      const added = await pi.exec("jj", addArgs, { timeout: 60_000 });
+      if (added.code !== 0) throw new Error(commandError(added.stderr, "jj workspace creation failed"));
 
       let childSnapshot: JjSnapshot;
       try {
@@ -670,11 +680,10 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           cmux: { workspaceId: `pending-${id}` },
           externalRuns: [],
         });
-        ctx.ui.notify(`jj workspace was created at ${destination}, but inspection failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-        return;
+        throw new Error(`jj workspace was created, but inspection failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       const now = new Date().toISOString();
-      let goal = writeGoal({
+      const goal = writeGoal({
         version: 1,
         id,
         name,
@@ -697,6 +706,10 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           { pane: { surfaces: [{ type: "terminal", command: "exec fish -l" }] } },
         ],
       });
+      if (signal?.aborted) {
+        updateGoal(goal.id, current => withUpdate(current, { status: "error" }));
+        throw new Error("Cancelled after jj creation; cmux launch was not started.");
+      }
       let created: ReturnType<typeof workspaceResult>;
       try {
         const result = await cmux.rpc("workspace.create", {
@@ -709,20 +722,61 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         });
         created = workspaceResult(result);
       } catch (error) {
-        goal = writeGoal(withUpdate(goal, { status: "error" }));
-        ctx.ui.notify(
-          `jj workspace created at ${destination}, but cmux launch failed: ${error instanceof Error ? error.message : String(error)}`,
-          "error",
-        );
-        return;
+        updateGoal(goal.id, current => withUpdate(current, { status: "error" }));
+        throw new Error(`jj workspace created, but cmux launch was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
       }
 
-      goal = writeGoal(withUpdate(goal, {
-        status: "active",
-        cmux: { workspaceId: created.workspaceId, surfaceId: created.surfaceId },
-      }));
+      receipt.workspaceId = created.workspaceId;
+      // Child startup may already have bound its session while workspace.create was in flight.
+      const bound = updateGoal(goal.id, current => {
+        if (current.cmux.workspaceId !== `pending-${id}` && current.cmux.workspaceId !== created.workspaceId) {
+          throw new Error("Child workspace binding changed during launch; refusing to overwrite it.");
+        }
+        return withUpdate(current, { status: "active", cmux: {
+          workspaceId: created.workspaceId, surfaceId: current.cmux.surfaceId || created.surfaceId,
+        } });
+      });
+      if (!bound) throw new Error("Created goal record disappeared during launch.");
       await showAllGoalStatuses(cmux, ctx);
-      ctx.ui.notify(`Created goal “${name}” at ${destination}`, "info");
+      return { ...receipt, status: "created", message: `Created goal “${name}” at ${destination}. The source workspace stays open; its goal is logically parked.` };
+    } catch (error) {
+      return { ...receipt, status: "failed", recoveryRequired: mutationStarted,
+        message: `${error instanceof Error ? error.message : String(error)}${mutationStarted ? " Creation may be partial; inspect the reported workspace/goal before trying again. Do not automatically retry." : ""}` };
+    } finally { lifecycleBusy = false; }
+  }
+
+  pi.registerCommand("goal-fork", {
+    description: "Create a confirmed jj + cmux + Pi goal. Usage: /goal-fork [name] [--independent|--stacked]",
+    handler: async (args, ctx) => {
+      try {
+        const result = await forkGoal(parseForkArgs(args), ctx);
+        const message = [result.message,
+          ...(result.status === "failed" && result.workspaceRoot ? [`Workspace: ${result.workspaceRoot}`, `Goal ID: ${result.goalId}`] : []),
+        ].join("\n");
+        ctx.ui.notify(message, result.status === "failed" ? "error" : "info");
+      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+    },
+  });
+
+  pi.registerTool({
+    name: "goal_fork",
+    label: "Fork goal workspace",
+    description: "Create a new goal with an isolated jj workspace and focused cmux Pi/Fish workspace, after interactive confirmation. Independent shares the confirmed source commit's parents; stacked builds on it. Omit ancestry to ask the user. The source workspace and jobs stay open; its goal is logically parked. Starts a fresh Pi session, not a conversation clone. Returns created/cancelled or a failure with recovery details; never automatically retry a partial creation.",
+    promptSnippet: "Create a confirmed goal with isolated jj and cmux workspaces",
+    promptGuidelines: [
+      "Use goal_fork only when the user asks to create a separate goal/workspace. It does not fork the conversation history.",
+      "Preserve goal_fork's interactive confirmation; omit ancestry when the user has not chosen independent versus stacked.",
+      "Do not automatically retry goal_fork after partial or uncertain creation; inspect the reported goal/workspace first.",
+    ],
+    parameters: Type.Object({
+      name: Type.String({ minLength: 1, maxLength: 80, description: "Short goal name; at most 80 UTF-8 bytes, no control characters" }),
+      ancestry: Type.Optional(StringEnum(["independent", "stacked"] as const)),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (!firstString(params.name, 80)) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
+      const result = await forkGoal(params, ctx, signal);
+      if (result.status === "failed") throw new Error(JSON.stringify(result));
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });
 

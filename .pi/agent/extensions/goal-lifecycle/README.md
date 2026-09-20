@@ -18,6 +18,50 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 
 `--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
 
+## Agent-initiated goal fork
+
+The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`:
+
+```json
+{"name":"Investigate retry handling","ancestry":"independent"}
+```
+
+`name` is required (1–80 UTF-8 bytes, no control characters). `ancestry` can be
+`independent` or `stacked`; omit it when the user has not chosen, and Pi asks.
+Names are passed as data, not interpreted as slash-command flags. The agent may
+initiate a fork only when the user requests a separate goal/workspace; creation
+still requires the interactive confirmation. Non-interactive runs fail closed.
+
+This creates a **fresh** Pi session in a new jj/cmux workspace, not a clone of the
+conversation, plans or progress. The new workspace is focused. The source goal
+becomes logically parked, but its Pi, terminals and supervised jobs stay open.
+The tool does not wait for its own agent turn to become idle and does not inject
+a user prompt or start a model request.
+
+Tool and slash-command forks share the lifecycle gate with park/resume/delete.
+The source goal and jj commit are rechecked after confirmation, and creation pins
+the confirmed commit (or all its parents for independent ancestry), rather than
+using mutable `@`. A child session binding recorded during launch is preserved.
+
+A successful receipt contains `status: "created"`, goal ID, ancestry, jj workspace
+path and cmux workspace ID. This confirms workspace creation, not successful Pi
+startup. Declined/pre-creation aborted requests return `cancelled` without creating
+a workspace. Failures are tool errors with a JSON recovery receipt. After a
+creation attempt begins, that receipt includes the intended goal ID/path and
+`recoveryRequired: true`; the ID may not yet have a saved registry row if jj failed.
+Never automatically retry partial or uncertain creation, or delete its workspace.
+
+Cancellation during jj creation lets that bounded operation settle and records
+its outcome. If cancelled before cmux launch, the jj workspace/error record stays
+for recovery and no cmux workspace is launched. Once a cmux request is sent, its
+known result is recorded; a lost acknowledgement remains explicitly uncertain.
+
+Tests exercise the tool and command through shared code with mocked cmux/exec,
+including cancellation, concurrent requests, source changes, partial failures and
+early child startup. A disposable real jj repository checks pinned stacked and
+merge-parent independent ancestry. Tests do not launch real Pi/cmux workspaces.
+Reload Pi to expose `goal_fork` to the agent.
+
 ## Parking and resuming
 
 Closing is termination, not suspension. Parking always asks for confirmation: the supervisor can report its running-job count, but cannot rule out Pi `!` commands or jobs in sibling terminals. Cancel leaves the goal and processes unchanged. The command refuses ephemeral/missing session files and busy or changed sessions. A non-model checkpoint preserves the active session branch; the file is validated and flushed, then SQLite records the parked state **before** the close RPC. A failed/uncertain close leaves that saved state recoverable; it does not claim the workspace disappeared.

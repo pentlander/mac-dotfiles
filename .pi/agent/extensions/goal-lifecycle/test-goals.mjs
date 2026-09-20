@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createJiti } from "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.mjs";
 
@@ -81,6 +82,8 @@ function fixture(options = {}) {
     },
     async exec(command, args) {
       calls.push({ command, args: [...args] });
+      const overridden = await options.exec?.(command, args);
+      if (overridden !== undefined) return overridden;
       if (command === "jj") {
         const requestedRoot = args[1];
         const operation = args.slice(2);
@@ -146,6 +149,7 @@ function fixture(options = {}) {
   };
   extension(pi, { cmux });
   const ctx = {
+    hasUI: true,
     cwd: repository,
     async waitForIdle() { effects.push("idle"); await options.waitForIdle?.(); },
     isIdle: () => !options.busy,
@@ -684,7 +688,7 @@ test("confirmed goal-fork creates an isolated jj workspace and native cmux Pi/Fi
 
     const add = app.calls.find((call) => call.command === "jj" && call.args.includes("add"));
     assert.ok(add.args.includes("--revision"));
-    assert.ok(add.args.includes("@"));
+    assert.equal(add.args[add.args.indexOf("--revision") + 1], "sourcecommit");
     const launch = app.cmuxCalls.find((call) => call.kind === "rpc" && call.method === "workspace.create");
     assert.equal(launch.params.workspace_env.PI_GOAL_ID, child.id);
     assert.equal(launch.params.focus, true);
@@ -697,6 +701,185 @@ test("confirmed goal-fork creates an isolated jj workspace and native cmux Pi/Fi
   } finally {
     app.restore();
   }
+});
+
+async function agentFork(app, params = { name: "Other work", ancestry: "independent" }, signal) {
+  return app.tools.get("goal_fork").execute("fork-call", params, signal, undefined, app.ctx);
+}
+
+for (const ancestry of ["independent", "stacked"]) {
+  test(`goal_fork tool shares the confirmed workflow for ${ancestry}, without closing caller or copying history`, async () => {
+    const app = fixture();
+    try {
+      const source = await attach(app); app.confirms.push(true);
+      // A tool runs during the agent turn, not from an idle command context.
+      app.ctx.isIdle = () => false;
+      app.ctx.waitForIdle = () => { throw Error("Tool must not wait for its own turn"); };
+      const result = await agentFork(app, { name: "Quote ' --stacked $(touch nope)", ancestry });
+      const receipt = result.details; assert.deepEqual(JSON.parse(result.content[0].text), receipt);
+      assert.equal(receipt.status, "created"); assert.equal(receipt.ancestry, ancestry);
+      const child = registry.readGoal(receipt.goalId); assert.equal(child.jj.workspaceRoot, receipt.workspaceRoot);
+      assert.equal(child.cmux.workspaceId, receipt.workspaceId); assert.equal(child.jj.ancestry, ancestry);
+      assert.equal(registry.readGoal(source.id).status, "parked");
+      const add = app.calls.find(c => c.args.includes("add"));
+      assert.equal(add.args[add.args.indexOf("--message") + 1], "Quote ' --stacked $(touch nope)");
+      assert.equal(add.args[add.args.indexOf("--revision") + 1], ancestry === "stacked" ? "sourcecommit" : "sourcecommit-");
+      assert.equal(app.confirmPrompts.length, 1);
+      assert.match(app.confirmPrompts[0][1], new RegExp(`Ancestry: ${ancestry}`));
+      const launch = app.cmuxCalls.find(c => c.method === "workspace.create");
+      assert.equal(launch.params.layout.split, 2 / 3); assert.equal(launch.params.workspace_env.PI_GOAL_ID, receipt.goalId);
+      assert.doesNotMatch(launch.params.layout.children[0].pane.surfaces[0].command, /--session|--continue/);
+      assert.equal(app.cmuxCalls.some(c => c.method === "workspace.close"), false);
+      assert.equal(app.effects.includes("shutdown"), false); assert.equal(app.effects.includes("idle"), false);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("goal_fork omitted ancestry asks rather than assuming, and cancellation performs no mutation", async () => {
+  const app = fixture();
+  try {
+    await attach(app); app.selections.push("Cancel");
+    assert.equal((await agentFork(app, { name: "Other work" })).details.status, "cancelled");
+    app.selections.push("Independent — share the current change's parent(s)"); app.confirms.push(false);
+    assert.equal((await agentFork(app, { name: "Other work" })).details.status, "cancelled");
+    assert.equal(registry.listGoals().length, 1); assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    assert.equal(app.cmuxCalls.some(c => c.method === "workspace.create"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal_fork validates names, UI and attachment before prompting or mutating", async () => {
+  const app = fixture();
+  try {
+    await assert.rejects(agentFork(app), /Attach the current workspace/);
+    await attach(app);
+    for (const name of ["", " ", "x\nsecret", "é".repeat(41)]) await assert.rejects(agentFork(app, { name }), /Goal names/);
+    await assert.rejects(agentFork(app, { name: "Name", ancestry: "unexpected" }), /Choose independent or stacked/);
+    app.ctx.hasUI = false; await assert.rejects(agentFork(app), /interactive confirmation/);
+    assert.equal(app.confirmPrompts.length, 0); assert.equal(registry.listGoals().length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal_fork honors pre-abort and abort during confirmation before any creation", async () => {
+  const app = fixture();
+  try {
+    await attach(app); const pre = new AbortController(); pre.abort();
+    assert.equal((await agentFork(app, undefined, pre.signal)).details.status, "cancelled"); assert.equal(app.confirmPrompts.length, 0);
+    const controller = new AbortController();
+    app.ctx.ui.confirm = async (_title, _text, options) => { assert.equal(options.signal, controller.signal); controller.abort(); return true; };
+    assert.equal((await agentFork(app, undefined, controller.signal)).details.status, "cancelled");
+    assert.equal(app.calls.some(c => c.args.includes("add")), false); assert.equal(registry.listGoals().length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal_fork serializes simultaneous tool/command/park requests through the lifecycle gate", async () => {
+  const app = fixture();
+  try {
+    await attach(app); let entered; const waiting = new Promise(resolve => { entered = resolve; }); let confirm;
+    app.ctx.ui.confirm = () => { entered(); return new Promise(resolve => { confirm = resolve; }); };
+    const first = agentFork(app); await waiting;
+    await assert.rejects(agentFork(app), /already running/);
+    await app.commands.get("goal-fork").handler("Another --stacked", app.ctx);
+    await app.commands.get("goal-park").handler("", app.ctx);
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    confirm(false); assert.equal((await first).details.status, "cancelled");
+    app.ctx.ui.confirm = async () => true;
+    assert.equal((await agentFork(app)).details.status, "created");
+    assert.equal(app.calls.filter(c => c.args.includes("add")).length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal_fork rejects a source change rewritten while confirmation was open", async () => {
+  let changed = false;
+  const app = fixture({ exec: async (_command, args) => changed && args.includes("log") ? { code: 0, stdout: "sourcechange\nchangedcommit\n", stderr: "" } : undefined });
+  try {
+    await attach(app); app.ctx.ui.confirm = async () => { changed = true; return true; };
+    await assert.rejects(agentFork(app), /Source jj commit changed/);
+    assert.equal(app.calls.some(c => c.args.includes("add")), false); assert.equal(registry.listGoals().length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const stage of ["add", "inspect", "launch"]) {
+  test(`goal_fork ${stage} failure reports partial/uncertain recovery and does not retry or delete`, async () => {
+    let created = false;
+    const app = fixture({
+      exec: async (_command, args) => {
+        if (args.includes("add")) { created = true; if (stage === "add") return { code: 1, stdout: "", stderr: "creation failed" }; }
+        if (stage === "inspect" && created && args.includes("root")) return { code: 1, stdout: "", stderr: "inspection failed" };
+      },
+      rpc: async method => { if (stage === "launch" && method === "workspace.create") throw Error("launch uncertain"); },
+    });
+    try {
+      await attach(app); app.confirms.push(true);
+      await assert.rejects(agentFork(app), error => {
+        const receipt = JSON.parse(error.message);
+        assert.equal(receipt.status, "failed"); assert.equal(receipt.recoveryRequired, true);
+        assert.ok(receipt.workspaceRoot); assert.ok(receipt.goalId); assert.match(receipt.message, /Do not automatically retry/);
+        if (stage !== "add") assert.equal(registry.readGoal(receipt.goalId).status, "error");
+        return true;
+      });
+      assert.equal(app.calls.filter(c => c.args.includes("add")).length, 1);
+      assert.equal(app.cmuxCalls.filter(c => c.method === "workspace.create").length, stage === "launch" ? 1 : 0);
+      assert.equal(app.calls.some(c => c.args.includes("forget")), false);
+      assert.equal(app.cmuxCalls.some(c => c.method === "workspace.close"), false);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("goal_fork cancellation after jj creation retains recovery state without launching cmux", async () => {
+  const controller = new AbortController();
+  const app = fixture({ exec: async (_command, args) => { if (args.includes("add")) controller.abort(); } });
+  try {
+    await attach(app); app.confirms.push(true);
+    await assert.rejects(agentFork(app, undefined, controller.signal), error => {
+      const result = JSON.parse(error.message);
+      assert.equal(result.status, "failed"); assert.equal(result.recoveryRequired, true);
+      assert.equal(registry.readGoal(result.goalId).status, "error");
+      assert.match(result.message, /cmux launch was not started/); return true;
+    });
+    assert.equal(app.calls.filter(c => c.args.includes("add")).length, 1);
+    assert.equal(app.cmuxCalls.some(c => c.method === "workspace.create"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal_fork preserves child startup bindings written before cmux acknowledges creation", async () => {
+  const app = fixture({ rpc: async (method, params) => {
+    if (method !== "workspace.create") return;
+    registry.updateGoal(params.workspace_env.PI_GOAL_ID, goal => ({ ...goal,
+      pi: { sessionId: "new-session", sessionFile: "/saved/child.jsonl", cwd: params.cwd },
+      cmux: { workspaceId: "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC", surfaceId: "startup-surface" },
+    }));
+  } });
+  try {
+    await attach(app); app.confirms.push(true); const result = await agentFork(app);
+    const goal = registry.readGoal(result.details.goalId);
+    assert.equal(goal.pi.sessionId, "new-session"); assert.equal(goal.pi.sessionFile, "/saved/child.jsonl");
+    assert.equal(goal.cmux.surfaceId, "startup-surface"); assert.equal(goal.status, "active");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("pinned jj ancestry preserves both merge parents for independent forks and the source for stacked forks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-fork-jj-"));
+  const repo = path.join(root, "repo"); const config = path.join(root, "config.toml");
+  fs.writeFileSync(config, '[user]\nname = "Test"\nemail = "test@example.invalid"\n[signing]\nbehavior = "drop"\n');
+  const run = (...args) => {
+    const result = spawnSync("jj", args, { cwd: root, encoding: "utf8", timeout: 10000, env: { ...process.env, JJ_CONFIG: config } });
+    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
+  };
+  try {
+    run("git", "init", repo);
+    run("-R", repo, "describe", "-m", "left"); const left = run("-R", repo, "log", "-r", "@", "--no-graph", "-T", "commit_id");
+    run("-R", repo, "new", "root()", "-m", "right"); const right = run("-R", repo, "log", "-r", "@", "--no-graph", "-T", "commit_id");
+    run("-R", repo, "new", left, right, "-m", "merge"); const source = run("-R", repo, "log", "-r", "@", "--no-graph", "-T", "commit_id");
+    // Even if @ advances after confirmation, the revision supplied to workspace add stays pinned.
+    run("-R", repo, "new", "-m", "later work");
+    for (const ancestry of ["independent", "stacked"]) {
+      const destination = path.join(root, ancestry);
+      const revision = ancestry === "stacked" ? source.slice(0, 12) : `${source.slice(0, 12)}-`;
+      run("-R", repo, "workspace", "add", "--name", ancestry, "--revision", revision, destination);
+      const parents = run("-R", destination, "log", "-r", "@-", "--no-graph", "-T", 'commit_id ++ "\\n"').split("\n").sort();
+      assert.deepEqual(parents, (ancestry === "stacked" ? [source] : [left, right]).sort());
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("direct cmux transport sends capability-wrapped newline-delimited v2 RPC", async () => {
