@@ -89,6 +89,20 @@ test('Astra effort comparison keeps task/model fixed and uses a fresh three-atte
   assert.match(effort.mode, /dry-run/);
 });
 
+test('hard scheduler case is separate, bounds all three attempts and pins the local oracle', () => {
+  const script = new URL('./compare.mjs', import.meta.url).pathname;
+  const result = JSON.parse(execFileSync(process.execPath, [script, '--astra-scheduler'], { encoding: 'utf8' }));
+  assert.equal(result.case, 'astra-scheduler-comparison-v1');
+  assert.equal(result.sourceHash, '2eaa42b0848b4000792a85e79230270bf6e3b8db8ab83a4112ac742fe6e32896');
+  assert.deepEqual(result.order, ['astra-low', 'astra-medium', 'astra-high']);
+  assert.equal(result.limits.modelRequests, 3);
+  assert.equal(result.limits.perModelMs, 120000);
+  assert.deepEqual(result.oracleHashes.map(x => x.name), ['SCHEDULER-ORACLE.md', 'test-scheduler-oracle.mjs']);
+  assert.equal(result.oracleHashes[0].sha256, '6a24c477024852d86b6095e7efd332475f3ce1b0498a2553fd5b1bb7995e6202');
+  assert.equal(result.oracleHashes[1].sha256, 'e585780fe07fe8a79eff09578ff671b9492b0b22f7462e07e6111f469b5eca5b');
+  assert.match(result.mode, /dry-run/);
+});
+
 test('comparison price guard includes tiers and full Codex output', () => {
   assert.equal(ceiling({ api: 'openai-codex-responses', contextWindow: 272000, maxTokens: 128000,
     cost: { input: 10, cacheRead: 1, cacheWrite: 12.5, output: 50,
