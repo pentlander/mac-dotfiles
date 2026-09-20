@@ -7,7 +7,7 @@ const jiti = createJiti(import.meta.url, { alias: {
   '@earendil-works/pi-ai': root + '/node_modules/@earendil-works/pi-ai/dist/index.js',
 } });
 const extension = await jiti.import('./index.ts', { default: true });
-const { compact } = await import(root + '/dist/index.js');
+const { compact, AgentSession, SessionManager } = await import(root + '/dist/index.js');
 const CONFIG = 'compaction-thinking-config-v1';
 const usage = { input: 12, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 19,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -24,9 +24,10 @@ function preparation(split = false) {
 function fixture(options = {}) {
   const events = new Map(), commands = new Map(), entries = [...(options.entries ?? [])], notices = [], calls = [], authCalls = [];
   let branch = entries;
+  let clock = 1000;
   const controller = new AbortController();
   const pi = { on: (name, handler) => events.set(name, handler), registerCommand: (name, command) => commands.set(name, command),
-    appendEntry(type, data) { if (options.appendFails) throw Error('PRIVATE'); entries.push({ type: 'custom', customType: type, data }); },
+    appendEntry(type, data) { if (options.appendFails || (options.timingAppendFails && type === 'compaction-timing-v1')) throw Error('PRIVATE'); entries.push({ type: 'custom', customType: type, data }); },
     getThinkingLevel: () => options.thinking ?? 'xhigh', setThinkingLevel() { throw Error('Must not change coding thinking'); } };
   const provider = { streamSimple(requestModel, context, streamOptions) {
     calls.push({ model: requestModel, context, options: streamOptions });
@@ -38,10 +39,12 @@ function fixture(options = {}) {
       async getApiKeyAndHeaders(m) { authCalls.push(m); return options.auth ?? { ok: true, apiKey: 'fixture-key', headers: { 'X-Fixture': 'yes' }, baseUrl: 'https://fixture.invalid', env: { FIXTURE: 'yes' } }; },
       complete() { throw Error('Must use provider.streamSimple for portable reasoning options'); } } };
   let settingsReads = 0;
-  extension(pi, () => { settingsReads++; return options.retry ?? { enabled: false, maxRetries: 0, baseDelayMs: 0 }; });
+  extension(pi, () => { settingsReads++; return options.retry ?? { enabled: false, maxRetries: 0, baseDelayMs: 0 }; }, () => clock);
   const event = { preparation: preparation(options.split), customInstructions: 'Preserve constraints', reason: options.reason ?? 'manual', signal: controller.signal };
   return { pi, ctx, event, controller, events, commands, entries, notices, calls, authCalls,
     get settingsReads() { return settingsReads; },
+    advance: ms => { clock += ms; },
+    timings: () => entries.filter(e => e.customType === 'compaction-timing-v1').map(e => e.data),
     fire: (name, e = {}) => events.get(name)?.(e, ctx),
     command: (args = '') => commands.get('compaction-thinking').handler(args, ctx),
     run: () => events.get('session_before_compact')(event, ctx), setBranch: (value) => { branch = value; } };
@@ -79,7 +82,9 @@ test('failed persistence leaves the prior mode unchanged and hides exception tex
   assert.equal(await app.run(), undefined); assert.equal(app.entries.length, 0); assert.doesNotMatch(JSON.stringify(app.notices), /PRIVATE/);
 });
 for (const reason of ['manual', 'threshold', 'overflow']) {
-  test(`${reason} compaction uses low effort and retains native prompts, boundaries, tracking and usage`, async () => {
+  test(`${reason} compaction uses low effort and retains native prompts, boundaries, tracking and usage`, async t => {
+    // Native prompt messages include Date.now(); compare semantics at the same timestamp.
+    t.mock.method(Date, 'now', () => 1000);
     const app = fixture({ reason }); await app.command('on');
     const before = structuredClone(app.event.preparation), result = await app.run();
     assert.equal(app.calls.length, 1); assert.equal(app.calls[0].options.reasoning, 'low');
@@ -168,6 +173,166 @@ test('abort during response cannot save a partial summary', async () => {
   const app = fixture({ respond: (_n, controller) => { controller.abort(); return reply(); } });
   await app.command('on'); assert.deepEqual(await app.run(), { cancel: true });
 });
+for (const reason of ['manual', 'threshold', 'overflow']) {
+  for (const mode of ['current', 'low']) {
+    test(`timing covers ${reason} ${mode} through the terminal event, not just the model call`, async () => {
+      const app = fixture({ reason }); await app.command(mode);
+      const result = await app.run();
+      assert.equal(Boolean(result?.compaction), mode === 'low');
+      assert.deepEqual(app.timings(), []);
+      app.advance(1250.5);
+      const event = { reason, compactionEntry: { id: 'compacted-id', summary: 'PRIVATE', usage } };
+      assert.equal(await app.fire('session_compact', event), undefined);
+      assert.deepEqual(app.timings(), [{ version: 1, durationMs: 1250.5, reason, outcome: 'completed', compactionEntryId: 'compacted-id' }]);
+      app.advance(999); await app.fire('session_compact', event);
+      assert.equal(app.timings().length, 1);
+      await app.command('status'); assert.match(app.notices.at(-1)[0], /completed.*1\.250s hook-to-terminal/);
+      assert.equal(app.calls.length, mode === 'low' ? 1 : 0);
+    });
+  }
+}
+
+test('failed and aborted native attempts are timed, without copying error bodies', async () => {
+  const app = fixture();
+  for (const aborted of [false, true]) {
+    await app.run(); app.advance(250);
+    await app.fire('session_compact_failed', { reason: 'manual', aborted, errorMessage: 'PRIVATE' });
+  }
+  assert.deepEqual(app.timings().map(t => [t.durationMs, t.outcome]), [[250, 'failed'], [250, 'aborted']]);
+  assert.doesNotMatch(JSON.stringify(app.entries), /PRIVATE/);
+});
+
+test('override failure remains failed even though the native cancel gate reports aborted', async () => {
+  const app = fixture({ respond: () => reply({ stopReason: 'error', errorMessage: 'PRIVATE' }) });
+  await app.command('low'); assert.deepEqual(await app.run(), { cancel: true }); app.advance(500);
+  await app.fire('session_compact_failed', { reason: 'manual', aborted: true });
+  assert.equal(app.timings()[0].outcome, 'failed'); assert.equal(app.timings()[0].durationMs, 500);
+  assert.equal(app.calls.length, 1); assert.doesNotMatch(JSON.stringify(app.timings()), /PRIVATE/);
+});
+
+test('aborted override is timed after cancellation unwinds, including pre-abort', async () => {
+  for (const preAbort of [false, true]) {
+    const app = fixture({ respond: (_n, controller) => { controller.abort(); return reply(); } });
+    await app.command('low'); if (preAbort) app.controller.abort();
+    assert.deepEqual(await app.run(), { cancel: true }); app.advance(175);
+    await app.fire('session_compact_failed', { reason: 'manual', aborted: true });
+    assert.equal(app.timings()[0].outcome, 'aborted'); assert.equal(app.timings()[0].durationMs, 175);
+  }
+});
+
+test('split-turn calls and retries produce one timing for the whole attempt', async () => {
+  const app = fixture({ split: true, retry: { enabled: true, maxRetries: 1, baseDelayMs: 0 },
+    respond: n => { app.advance(50); return n === 1 ? reply({ stopReason: 'error', errorMessage: '503 service unavailable' }) : reply(); } });
+  await app.command('low'); assert.ok((await app.run()).compaction);
+  app.advance(10); await app.fire('session_compact', { reason: 'manual', compactionEntry: { id: 'split' } });
+  assert.equal(app.calls.length, 3); assert.equal(app.timings().length, 1); assert.equal(app.timings()[0].durationMs, 160);
+});
+
+test('timing persists across reload and follows only the destination branch', async () => {
+  const app = fixture(); await app.run(); app.advance(100);
+  await app.fire('session_compact', { reason: 'manual', compactionEntry: { id: 'first' } });
+  const resumed = fixture({ entries: app.entries }); await resumed.fire('session_start'); await resumed.command('status');
+  assert.match(resumed.notices.at(-1)[0], /0\.100s/);
+  resumed.setBranch([]); await resumed.fire('session_tree'); await resumed.command('status');
+  assert.match(resumed.notices.at(-1)[0], /No saved compaction timing/);
+});
+
+test('missing start, mismatched reason, reset and overlapping attempts never invent durations', async () => {
+  const app = fixture(); const terminal = { reason: 'manual', compactionEntry: { id: 'entry' } };
+  await app.fire('session_compact', terminal);
+  await app.run(); await app.fire('session_compact', { ...terminal, reason: 'overflow' });
+  for (const reset of ['session_start', 'session_tree', 'session_shutdown']) {
+    await app.run(); await app.fire(reset); await app.fire('session_compact', terminal);
+  }
+  await app.run(); await app.run(); app.advance(999);
+  await app.fire('session_compact', terminal); await app.fire('session_compact', terminal);
+  assert.deepEqual(app.timings(), []);
+  await app.run(); app.advance(1); await app.fire('session_compact', terminal);
+  assert.equal(app.timings()[0].durationMs, 1);
+});
+
+test('invalid clocks or saved records do not turn into zero or misleading status', async () => {
+  for (const value of [-1, Infinity, NaN]) {
+    const app = fixture(); await app.run(); app.advance(value);
+    await app.fire('session_compact', { reason: 'manual', compactionEntry: { id: 'entry' } });
+    assert.deepEqual(app.timings(), []);
+  }
+  for (const data of [null, { version: 9 }, { version: 1, durationMs: -1 }, { version: 1, durationMs: 2, reason: 'PRIVATE', outcome: 'completed' }]) {
+    const app = fixture({ entries: [{ type: 'custom', customType: 'compaction-timing-v1', data }] });
+    await app.fire('session_start'); await app.command('status');
+    assert.match(app.notices.at(-1)[0], /No saved compaction timing/); assert.doesNotMatch(JSON.stringify(app.notices), /PRIVATE/);
+  }
+});
+
+test('timing append failure cannot change compaction result and is not retried', async () => {
+  const app = fixture({ timingAppendFails: true }); await app.command('low'); assert.ok((await app.run()).compaction);
+  const terminal = { reason: 'manual', compactionEntry: { id: 'entry' } };
+  assert.equal(await app.fire('session_compact', terminal), undefined);
+  await app.fire('session_compact', terminal); await app.command('status');
+  assert.deepEqual(app.timings(), []); assert.equal(app.calls.length, 1);
+  assert.match(app.notices.at(-1)[0], /Latest timing could not be saved/);
+  assert.doesNotMatch(JSON.stringify(app.notices), /PRIVATE/);
+});
+
+for (const reason of ['manual', 'threshold', 'overflow']) {
+  for (const mode of ['current', 'low']) {
+    for (const outcome of ['completed', 'failed', 'aborted']) {
+      test(`installed native lifecycle: ${reason}/${mode}/${outcome} saves exactly one timing`, async () => {
+        const app = fixture({ respond: () => { app.advance(40); return outcome === 'failed'
+          ? reply({ stopReason: 'error', errorMessage: 'PRIVATE' }) : reply(); } });
+        const sm = SessionManager.inMemory();
+        for (let i = 0; i < 4; i++) {
+          sm.appendMessage({ role: 'user', content: `Fixture request ${i}`, timestamp: i });
+          sm.appendMessage(reply());
+        }
+        app.ctx.sessionManager = sm;
+        app.pi.appendEntry = (type, data) => sm.appendCustomEntry(type, data);
+        await app.command(mode);
+        // Run installed AgentSession lifecycle methods with local auth/generation and an in-memory session.
+        const session = {
+          model, sessionManager: sm,
+          agent: { state: { messages: sm.buildSessionContext().messages }, hasQueuedMessages: () => false },
+          settingsManager: { getCompactionSettings: () => ({ enabled: true, reserveTokens: 100, keepRecentTokens: 1 }) },
+          abort: async () => {}, _emit: () => {}, _clearManualCompactionState: () => {}, _resolveIdleWaitIfIdle: () => {},
+          _getSummarizationRequestAuth: async () => { app.advance(50); return { model }; },
+          _runDefaultCompaction: async prep => {
+            app.advance(40); if (outcome === 'failed') throw Error('PRIVATE');
+            return { summary: 'Native fixture summary', firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, usage };
+          },
+          _emitSessionCompactFailed: AgentSession.prototype._emitSessionCompactFailed,
+          _extensionRunner: {
+            hasHandlers: name => app.events.has(name),
+            async emit(event) {
+              app.advance(event.type === 'session_before_compact' ? 10 : 200);
+              const result = await app.fire(event.type, event);
+              return event.type === 'session_before_compact' && outcome === 'aborted' ? { cancel: true } : result;
+            },
+          },
+        };
+        if (reason === 'manual') {
+          const attempt = AgentSession.prototype.compact.call(session);
+          if (outcome === 'completed') await attempt; else await assert.rejects(attempt);
+        } else {
+          await AgentSession.prototype._runAutoCompaction.call(session, reason, reason === 'overflow');
+        }
+        const records = sm.getEntries().filter(e => e.type === 'custom' && e.customType === 'compaction-timing-v1');
+        assert.equal(records.length, 1); assert.equal(records[0].data.outcome, outcome);
+        // keepRecentTokens=1 deliberately creates a split turn: the override makes two summary calls.
+        const generationCalls = mode === 'low' ? (outcome === 'failed' ? 1 : 2) : (outcome === 'aborted' ? 0 : 1);
+        assert.equal(app.calls.length, mode === 'low' ? generationCalls : 0);
+        assert.equal(records[0].data.durationMs, 200 + generationCalls * 40);
+        assert.equal(records[0].data.reason, reason); assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
+        const compactions = sm.getEntries().filter(e => e.type === 'compaction');
+        assert.equal(compactions.length, outcome === 'completed' ? 1 : 0);
+        if (outcome === 'completed') {
+          assert.equal(records[0].data.compactionEntryId, compactions[0].id);
+          assert.equal(compactions[0].usage.totalTokens, usage.totalTokens * generationCalls);
+        }
+      });
+    }
+  }
+}
+
 test('selecting current mid-flight affects the next attempt, not coding effort or the current request', async () => {
   let finish;
   const app = fixture({ respond: () => new Promise(resolve => { finish = resolve; }) });

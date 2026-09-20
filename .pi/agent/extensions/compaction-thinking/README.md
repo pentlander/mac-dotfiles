@@ -45,10 +45,42 @@ a replacement summary. Failure cancels the attempt instead of silently making an
 native-effort request. Existing context stays intact; retry `/compact` or select `current`
 to use native behavior. Error notices do not copy provider exception bodies.
 
-Only a versioned level choice is appended as a custom session entry; it is not
-model context. No summaries, credentials or prompts are copied into extension state.
+The versioned level choice and the timing receipts below are custom session entries;
+they are not model context. No summaries, credentials or prompts are copied into extension state.
 The original transcript remains in Pi's session history. This is not a revival of the
 archived context-pruning experiments.
+
+## Elapsed compaction timing
+
+After `/reload`, timing is automatic whenever this extension is loaded, including
+`current`, matching-effort and non-reasoning native paths. It does not require
+`/context-pressure on`. `/compaction-thinking status` shows the last saved timing
+on the current branch; reload/resume restore it and tree navigation selects the
+destination branch's record.
+
+One `compaction-timing-v1` custom entry is appended per paired attempt with:
+`version: 1`, `durationMs`, `reason` (`manual|threshold|overflow`), `outcome`
+(`completed|failed|aborted`) and, on success, `compactionEntryId` linking to Pi's
+existing summary/usage entry. There is no duplicated summary, usage, model payload,
+private reasoning or error text. No network calls, timers, separate logs or settings
+changes are introduced. Failure to append telemetry cannot fail compaction and is
+not retried; status makes that failure explicit.
+
+**Boundary:** elapsed time uses a monotonic clock from the start of this extension's
+`session_before_compact` handler through its `session_compact` or
+`session_compact_failed` handler. It includes summary generation, split-turn calls,
+retries/backoff, override authentication, and saving/rebuilding the summary. It
+excludes initial native authentication/preparation and any earlier before-hook
+handlers, later terminal handlers, UI rendering and the timing receipt write itself.
+This is hook-to-terminal elapsed time, not provider-only latency or full UI latency.
+
+Native failures/cancellations after the start hook are timed; override errors that
+cancel native fallback are correctly recorded as failed rather than user-aborted.
+Failures before the start hook, interrupted attempts on reload/shutdown/tree switch,
+and ambiguous overlapping attempts have no inferred duration. Unpaired or duplicate
+terminal events add no timing. Old compactions cannot be backfilled from completion
+timestamps alone. Timing does not change thinking selection, compaction contents,
+retained history, budgets, retries or cancellation behavior.
 
 ## Tests
 
@@ -57,6 +89,11 @@ with fabricated messages and a mocked provider; no network/model calls occur. Co
 includes all level choices, model clamping, dynamic `current`, command persistence, branch
 restoration, unchanged coding effort, all compaction
 triggers, native output parity, split-turn usage, retry behavior, failure and cancellation.
+Timing tests use a deterministic clock and include the installed AgentSession manual,
+threshold and overflow lifecycle methods with in-memory sessions and fake auth/model
+responses. They verify native and overridden success/failure/cancellation, one receipt
+across retries/split turns, branch restoration, missing/ambiguous events and failed
+telemetry writes. No live compaction trial is needed to run these tests.
 
 Lower effort may reduce compaction latency, but neither a speedup nor summary-quality
 parity has been measured with a live model.

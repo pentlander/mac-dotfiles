@@ -1,6 +1,8 @@
 import { compact, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clampThinkingLevel, createAssistantMessageEventStream, type RetryPolicy } from "@earendil-works/pi-ai";
 
+import { createCompactionTiming } from "./timing.js";
+
 const CONFIG = "compaction-thinking-config-v1";
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "current"] as const;
 type CompactionThinking = typeof LEVELS[number];
@@ -15,10 +17,13 @@ function savedRetryPolicy(ctx: ExtensionContext): RetryPolicy {
 export default function compactionThinking(
   pi: ExtensionAPI,
   readRetryPolicy: (ctx: ExtensionContext) => RetryPolicy = savedRetryPolicy,
+  now: () => number = () => performance.now(),
 ): void {
   let level: CompactionThinking = "current";
+  const timing = createCompactionTiming(pi, now);
 
   function restore(ctx: ExtensionContext): void {
+    timing.restore(ctx);
     const entry = ctx.sessionManager.getBranch().findLast((item) => item.type === "custom" && item.customType === CONFIG);
     const data = entry?.type === "custom" ? entry.data as { version?: unknown; level?: unknown; enabled?: unknown } | undefined : undefined;
     level = data?.version === 2 && isLevel(data.level) ? data.level
@@ -47,11 +52,12 @@ export default function compactionThinking(
       }
       const effective = level === "current" ? ctx.thinkingLevel ?? pi.getThinkingLevel()
         : ctx.model ? clampThinkingLevel(ctx.model, level) : level;
-      ctx.ui.notify(`Compaction thinking: ${level}${level === "current" ? ` (follows conversation: ${effective})` : effective !== level ? ` (model uses ${effective})` : ""}. Coding thinking is unchanged. Applies to future compactions on this branch.`, "info");
+      ctx.ui.notify(`Compaction thinking: ${level}${level === "current" ? ` (follows conversation: ${effective})` : effective !== level ? ` (model uses ${effective})` : ""}. Coding thinking is unchanged. Applies to future compactions on this branch.\n${timing.status()}`, "info");
     },
   });
 
   pi.on("session_before_compact", async (event, ctx) => {
+    timing.begin(event.reason);
     const model = ctx.model;
     if (level === "current" || !model?.reasoning) return;
     const thinking = clampThinkingLevel(model, level);
@@ -89,6 +95,7 @@ export default function compactionThinking(
       event.signal.throwIfAborted();
       return { compaction: result };
     } catch {
+      if (!event.signal.aborted) timing.overrideFailed();
       // Throwing from an extension hook permits a native-effort fallback. Cancel
       // explicitly instead, retaining the old context and avoiding an extra model request.
       if (ctx.hasUI) ctx.ui.notify(event.signal.aborted

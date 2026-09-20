@@ -26,6 +26,9 @@ the same branch. Other sessions default off. If the mode entry is beyond the las
 - Assistant usage retains only numeric input/output/cache-read/cache-write token
   counts and total cost. Compaction usage has separate counters. Partial/error
   usage may be incomplete; unavailable usage is not imputed.
+- `measurementMs` is observer overhead, not compaction duration. Independent automatic
+  hook-to-terminal timing is provided by [compaction-thinking](../compaction-thinking/README.md#elapsed-compaction-timing),
+  even when this context-pressure observer is off.
 - Payload hook observations are **not a one-to-one request/response join**. Retries,
   auxiliary provider calls, and model switches can differ. No cache-hit or savings
   percentage is inferred from bytes. Cold/warm comparisons require a live trace.
