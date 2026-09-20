@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { createJiti } from '/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib/jiti.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { ceiling, failureTags } from './compare.mjs';
 
@@ -22,6 +28,39 @@ test('independent repro: per-chunk UTF-8 decoding corrupts valid JSON without a 
     assert.equal(Buffer.concat(chunks).toString('utf8'), expected);
   }
   assert.equal(corruptedBoundaries, 4);
+});
+
+test('Haiku false positive: successful stdout is returned intact even when omitted from diagnostic logs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-capture-check-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const body = source.slice(source.indexOf('function runCodeSearch('), source.indexOf('function formatRunFailure('));
+  const file = path.join(dir, 'capture.ts');
+  fs.writeFileSync(file, 'export default function(spawn, appendSearchLog) {\nconst CODE_SEARCH_BIN="code-search", CODE_SEARCH_TIMEOUT_MS=120000, MAX_CAPTURE_BYTES=10485760;\n' + body + '\nreturn runCodeSearch;\n}');
+  const factory = await createJiti(import.meta.url).import(file, { default: true });
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
+  const logs = [];
+  const run = factory(() => child, message => logs.push(message));
+  const response = run([], dir);
+  child.stdout.end('FOUND: result123');
+  child.stderr.end();
+  child.exitCode = 0;
+  child.emit('close', 0, null);
+  const result = await response;
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, 'FOUND: result123');
+  assert.ok(!logs.join('').includes('FOUND: result123'));
+});
+
+test('Haiku follow-up keeps the identical task and uses a separate one-request admission', () => {
+  const script = new URL('./compare.mjs', import.meta.url).pathname;
+  const original = JSON.parse(execFileSync(process.execPath, [script], { encoding: 'utf8' }));
+  const followup = JSON.parse(execFileSync(process.execPath, [script, '--haiku-followup'], { encoding: 'utf8' }));
+  assert.equal(followup.sourceHash, original.sourceHash);
+  assert.deepEqual(followup.order, ['haiku']);
+  assert.notEqual(followup.case, original.case);
+  assert.equal(followup.limits.modelRequests, 1);
+  assert.equal(followup.limits.maxWorstCaseSdkCost, 1);
+  assert.match(followup.mode, /dry-run/);
 });
 
 test('comparison price guard includes tiers and full Codex output', () => {

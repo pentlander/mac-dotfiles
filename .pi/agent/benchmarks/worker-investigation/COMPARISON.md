@@ -24,6 +24,18 @@ Astra also correctly distinguished raw-byte capture accounting from incremental 
 
 The production wrapper was **not changed** by this comparison. The local reproduction is in `test-comparison.mjs`; this task measures investigation results, not an implemented fix.
 
+## Separately authorized Haiku follow-up
+
+After the user requested another Haiku attempt, authentication succeeded. The **identical** source hash, instructions, thinking-off setting and output target were reused in a new one-request admission; neither previous admission was reopened.
+
+- First public text: **1.801 s**; finished: **5.530 s**.
+- Input/output: **1,323 / 340 tokens**; no cache reads/writes; SDK cost estimate **$0.003023**.
+- Auth: 1 ms; shared setup: 509 ms. One model request, no retries. Receipts: `~/.cache/pi-worker-investigations/haiku-comparison-followup-v1/`.
+- **Incorrect finding:** Haiku called omission of successful stdout from diagnostic logs a critical capture/corruption bug. The function deliberately logs successful progress without result bodies but returns the complete stdout to its caller. It missed the actual UTF-8 bug.
+- An independent test executed the actual capture function with a mock child: successful stdout was returned intact while absent from diagnostic logs, confirming the claimed corruption did not occur. Haiku's proposed logging change was not applied.
+
+Haiku was the fastest response, but did **not** complete this investigation correctly. Its wall time therefore is not time to a correct result; accepting it would require further investigation/rework. This later run also adds a timing/order confound, and one miss does not establish a general accuracy ranking. The three successful model responses total **$0.0309852** in SDK estimates.
+
 ## Accounting and limits
 
 - Haiku's authentication failure took 211 ms and produced zero instrumented model fetches. That is not model-response latency.
@@ -33,4 +45,4 @@ The production wrapper was **not changed** by this comparison. The local reprodu
 - Receipts and final public answers: `~/.cache/pi-worker-investigations/three-model-comparison-v1/`. No private reasoning or provider error bodies are retained.
 - `compare.mjs` defaults to dry-run and rejects reuse of this case admission. A repeat needs fresh authorization and a separate bounded case; do not delete admissions to renew spending.
 
-**Practical takeaway:** Astra-low is worth considering when latency matters; Luna is much cheaper and still found the bug. Haiku remains unmeasured until Anthropic authentication is refreshed. Defaults were not changed.
+**Practical takeaway:** Astra-low gave the strongest result on this task: correct finding, faster completion than Luna and a better regression recipe. Luna was cheapest and still found the bug. Haiku was fastest but wrong, so its raw latency did not translate to correct completed work. Defaults were not changed.
