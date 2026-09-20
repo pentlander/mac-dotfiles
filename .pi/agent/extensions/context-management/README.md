@@ -61,25 +61,17 @@ in-memory metrics; previous intervals remain in session history. An uncertain fa
 append is not retried. The mode entry contains only a version and enabled boolean.
 No separate transcript cache, database migration, or global session scan is added.
 
-## Safety contract for subsequent phases
+## Retired experiments
 
-- Treat unknown tools, Bash, mutations, errors, cancellation, incomplete pairs,
-  unique evidence, and opaque/signed/image blocks as protected by default.
-- Eligibility requires content/snapshot evidence, valid pairing and working source
-  recovery, not arguments, age, or a relevance score alone. Stored history is never
-  rewritten; no tool execution is skipped or automatically repeated.
-- Distinguish exact redundancy removal, recoverable lossy compression, and semantic
-  selection in both policy and measurements. Required/fixed content imposes a floor.
-- The installed host's context estimate uses agent messages and provider usage,
-  not solely extension-projected messages. Do not suppress normal compaction on the
-  basis of a smaller projected payload; overflow recovery has its own one-retry guard.
-- Pi's compaction hook returns a summary plus kept-entry boundary, not arbitrary
-  replacement messages. Extractive-only compaction is not established as safe.
-- The installed default conversation serializer includes thinking and truncates
-  tool results. A future privacy-excluding custom compactor **cannot blindly delegate
-  failure to that serializer**; use a verified compatible path or stop safely.
-- Live cache, provider-token, continuation and recovery measurements remain required.
-  Synthetic byte-count tests cannot prove semantic preservation or total-context savings.
+Custom compaction, read projection and TypeSafe selection are no longer part of the
+active stack. Their measured results, limitations and archive location are recorded in
+[Context experiments: what we tried and why we stopped](../../CONTEXT-EXPERIMENTS.md).
+Old experimental mode entries are not interpreted by this measurement-only extension;
+existing sessions need `/reload` to unload previously registered controls.
+
+The reusable [agent-loop benchmark](../../benchmarks/agent-loop/README.md) is isolated
+outside the extensions directory. Neither retaining it nor the old reports authorizes
+new provider trials. No end-to-end speedup or compaction improvement is established.
 
 ## Validation
 
