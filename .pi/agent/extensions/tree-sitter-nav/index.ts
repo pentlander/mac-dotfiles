@@ -21,6 +21,7 @@ import { resolve, sep } from "node:path";
 import { statSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { parse as parseShell } from "shell-quote";
+import { appendSourceExcerpts, type SourceDetails } from "./source-excerpts.js";
 
 const CODE_SEARCH_BIN = "code-search";
 
@@ -71,6 +72,11 @@ export default function (pi: ExtensionAPI) {
         description: "Include function/method signatures with parameter types (default: false)",
       }),
     ),
+    includeSource: Type.Optional(
+      Type.Boolean({
+        description: "Append current source lines for up to 5 definitions (default: false). Whole spans only: 120 lines/8 KiB each, 16 KiB/400 lines total, within the tool output cap. Oversized/unavailable source is explicitly omitted. Inspect expands its target; scope expands the innermost symbol.",
+      }),
+    ),
     line: Type.Optional(
       Type.Integer({
         minimum: 1,
@@ -114,6 +120,7 @@ export default function (pi: ExtensionAPI) {
     fileCount?: number;
     truncated?: boolean;
     parseTimeMs?: number;
+    source?: SourceDetails;
   }
 
   pi.registerTool({
@@ -128,6 +135,7 @@ Use "outline" action (default) for a hierarchical tree view and "symbols" for a 
 Use "inspect" with exactly one of "line" or "symbol" to look inside a function or other symbol. It shows nested control flow, calls, local bindings, and nested symbols; narrow it with "depth" and "include".
 Use "scope" with "line" and optional "column" to return the enclosing class/module/function breadcrumb.
 Use "namePattern" to filter outline/symbol results by regex.
+Set includeSource=true to bundle up to 5 bounded definition excerpts with the lookup, avoiding a separate read when they fit. Source spans are at most 120 lines/8 KiB each, 16 KiB/400 lines total; omissions are explicit. This reads current files, not an atomic snapshot. Default output is unchanged.
 Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}.
 
 Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, PHP, C#, Scala, Lua, Bash, Zig, Elixir, Dart, OCaml, Markdown/MDX, YAML, TOML, HCL, Terraform.`,
@@ -139,10 +147,21 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       const absPath = resolve(ctx.cwd, rawPath);
 
       const start = performance.now();
+      const lookupStartedAt = performance.timeOrigin + start;
+      if (params.includeSource) _signal?.throwIfAborted();
 
       // Verify path exists
+      let sourceIsDirectory = false;
       try {
-        statSync(absPath);
+        const target = statSync(absPath);
+        sourceIsDirectory = target.isDirectory();
+        if (params.includeSource && !target.isFile() && !sourceIsDirectory) {
+          return {
+            content: [{ type: "text", text: `Not a regular file or directory: ${rawPath}` }],
+            isError: true,
+            details: { path: rawPath, action, isDirectory: false, symbolCount: 0 } as CodeNavDetails,
+          };
+        }
       } catch {
         return {
           content: [{ type: "text", text: `Path not found: ${rawPath}` }],
@@ -182,13 +201,13 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       }
 
       // Count symbols from output (rough estimate: non-empty, non-section-header lines)
-      const isDir = statSync(absPath).isDirectory();
+      const isDir = params.includeSource ? sourceIsDirectory : statSync(absPath).isDirectory();
       const symbolCount = output.split("\n").filter((l) => l.trim() && !l.startsWith("──") && !l.startsWith("[")).length;
 
-      // Apply truncation
+      // Source mode reserves room for omission notices; the default limits are unchanged.
       const truncation = truncateHead(output, {
-        maxLines: DEFAULT_MAX_LINES,
-        maxBytes: DEFAULT_MAX_BYTES,
+        maxLines: DEFAULT_MAX_LINES - (params.includeSource ? 8 : 0),
+        maxBytes: DEFAULT_MAX_BYTES - (params.includeSource ? 1024 : 0),
       });
 
       let resultText = truncation.content;
@@ -210,6 +229,20 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
         resultText += `\n\n${stderr.trim()}`;
       }
 
+      if (params.includeSource) {
+        const bounded = truncateHead(resultText, { maxLines: DEFAULT_MAX_LINES - 8, maxBytes: DEFAULT_MAX_BYTES - 1024 });
+        if (bounded.truncated) {
+          resultText = bounded.content + "\n[Navigation output truncated; narrow the lookup.]";
+          details.truncated = true;
+        }
+        const expanded = appendSourceExcerpts({ text: resultText, lookup: stdout, action, target: absPath,
+          isDirectory: isDir, cwd: ctx.cwd, startedAt: lookupStartedAt, maxBytes: DEFAULT_MAX_BYTES,
+          maxLines: DEFAULT_MAX_LINES, signal: _signal });
+        resultText = expanded.text;
+        details.source = expanded.source;
+        details.parseTimeMs = Math.round(performance.now() - start);
+      }
+
       return {
         content: [{ type: "text", text: resultText }],
         details,
@@ -228,6 +261,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
         text += theme.fg("dim", ` --name=${args.namePattern}`);
       }
       if (args.signatures) text += theme.fg("dim", " --signatures");
+      if (args.includeSource) text += theme.fg("dim", " --include-source");
       if (args.line !== undefined) text += theme.fg("dim", ` --line=${args.line}`);
       if (args.column !== undefined) text += theme.fg("dim", `:${args.column}`);
       if (args.symbol) text += theme.fg("dim", ` --symbol=${args.symbol}`);
@@ -277,6 +311,10 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
 
       if (details.truncated) {
         text += " " + theme.fg("warning", "(truncated)");
+      }
+      if (details.source) {
+        text += theme.fg("dim", `; ${details.source.included} source excerpts`);
+        if (details.source.omitted !== 0) text += theme.fg("warning", " (source omitted)");
       }
 
       if (expanded) {
