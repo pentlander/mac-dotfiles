@@ -18,7 +18,7 @@ node .pi/agent/benchmarks/worker-investigation/run.mjs --model astra-low
 | `luna` (opt-in) | `openai-codex/gpt-5.6-luna` | low |
 | `astra-low` (opt-in) | `openai-codex/gpt-6-astra` | low |
 
-IDs were verified against the installed local catalogue. These choices affect only the worker, not the conversation or compaction settings. Model names/size are not measured speed rankings; neither Luna nor Astra-low has been benchmarked here. No automatic fallback or model selection occurs.
+IDs were verified against the installed local catalogue. These choices affect only the worker, not the conversation or compaction settings. Model names/size are not speed rankings. A later, separately authorized one-shot comparison is recorded in [COMPARISON.md](COMPARISON.md): Astra-low finished faster on that task; Haiku could not authenticate. This is not a general benchmark. No automatic fallback or model selection occurs.
 
 A live invocation additionally requires `--run HASH` using the exact reviewed source hash, current user authorization and an unused case admission. The present `semantic-wrapper-v1` admission is **already consumed**. Switching profiles does not create another allowance. Do not remove the admission file to repeat a trial; a future authorized experiment needs a separately reviewed case and budget.
 
@@ -36,7 +36,7 @@ A live invocation additionally requires `--run HASH` using the exact reviewed so
 
 Haiku was selected for the first case. The runner stopped after **738 ms**, with **zero instrumented model fetches**, no candidate and no valid usage receipt. The reserved worst-case SDK cost was $0.27. The precise original setup/authentication error was not retained, so no specific root cause or zero billed cost is asserted. A subsequent local probe blocked all fetches; it confirmed that authentication resolution can fail before the instrumented model transport. It made no live model request.
 
-There was consequently no candidate to reproduce or repair, no completed delegated investigation, no measured quality result and no end-to-end speedup comparison. Local harness construction, catalogue inspection and failure diagnosis added overhead; they are not represented by the 738-ms attempt timer. The consumed admission is retained. A new live trial requires fresh approval; this failure does not authorize a retry with Luna or Astra.
+There was consequently no candidate to reproduce or repair, no completed delegated investigation, no measured quality result and no end-to-end speedup comparison. Local harness construction, catalogue inspection and failure diagnosis added overhead; they are not represented by the 738-ms attempt timer. The consumed admission is retained. This failure did not authorize a retry. The later user-approved three-model case has its own retained admission and report in [COMPARISON.md](COMPARISON.md); that allowance is also consumed.
 
 ## Local tests
 
