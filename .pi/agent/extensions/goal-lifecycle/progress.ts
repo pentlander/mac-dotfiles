@@ -215,6 +215,15 @@ function resolveTask(progress: GoalProgress, selector: string): GoalTask {
   return matches[0]!;
 }
 
+function firstSuggestedTask(db: DatabaseSync, goalId: string, candidates: GoalTask[]): GoalTask | undefined {
+  // Filter suggestions, not the ledger: deferred work must remain visible and recoverable.
+  const excluded = new Set((db.prepare(`SELECT l.task_id FROM goal_task_phases l
+    JOIN goal_plan_phases f ON f.id = l.phase_id JOIN goal_plans p ON p.id = f.plan_id
+    WHERE l.goal_id = ? AND (p.state IN ('deferred', 'superseded', 'completed')
+      OR f.state IN ('deferred', 'completed'))`).all(goalId) as Row[]).map((row) => String(row.task_id)));
+  return candidates.find((task) => task.state === "pending" && !excluded.has(task.id));
+}
+
 export function addGoalTasks(goalId: string, tasks: GoalTaskInput[], origin: GoalTask["origin"], defaults: Pick<GoalTaskInput, "phaseId" | "planRevision"> = {}): GoalProgress {
   if (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_TASKS) {
     throw new Error(`add_tasks requires 1–${MAX_TASKS} tasks`);
@@ -244,7 +253,10 @@ export function addGoalTasks(goalId: string, tasks: GoalTaskInput[], origin: Goa
         insert.run(id, goalId, current.tasks.length + index, task.text, origin, now, now);
         if (task.phaseId) linkTaskToPhase(db, goalId, id, task.phaseId, task.planRevision);
       });
-      if (!current.currentStep && !current.nextAction) writeSummary(db, { ...current, nextAction: inputs[0]!.text }, now);
+      if (!current.currentStep && !current.nextAction) {
+        const added = readProgressFromDatabase(db, goalId).tasks.slice(current.tasks.length);
+        writeSummary(db, { ...current, nextAction: firstSuggestedTask(db, goalId, added)?.text }, now);
+      }
       return readProgressFromDatabase(db, goalId);
     });
   } finally {
@@ -286,7 +298,7 @@ export function updateGoalTask(goalId: string, selector: string, state: GoalTask
       }
       db.prepare("UPDATE goal_tasks SET state = ?, updated_at = ? WHERE id = ?").run(state, now, task.id);
       const updated = readProgressFromDatabase(db, goalId);
-      const firstPending = updated.tasks.find((item) => item.state === "pending");
+      const firstPending = firstSuggestedTask(db, goalId, state === "pending" ? [{ ...task, state }] : updated.tasks);
       if (state === "in_progress") {
         writeSummary(db, { ...updated, currentStep: task.text, nextAction: firstPending?.text }, now);
       } else if (state === "completed") {
@@ -296,7 +308,7 @@ export function updateGoalTask(goalId: string, selector: string, state: GoalTask
           nextAction: firstPending?.text,
         }, now);
       } else {
-        writeSummary(db, { ...updated, nextAction: updated.nextAction || task.text }, now);
+        writeSummary(db, { ...updated, nextAction: updated.nextAction || firstPending?.text }, now);
       }
       return readProgressFromDatabase(db, goalId);
     });
@@ -320,7 +332,7 @@ export function removeGoalTask(goalId: string, selector: string): GoalProgress {
         ...current,
         tasks: remaining,
         currentStep: current.currentStep === task.text ? undefined : current.currentStep,
-        nextAction: current.nextAction === task.text ? remaining.find((item) => item.state === "pending")?.text : current.nextAction,
+        nextAction: current.nextAction === task.text ? firstSuggestedTask(db, goalId, remaining)?.text : current.nextAction,
       }, now);
       return readProgressFromDatabase(db, goalId);
     });

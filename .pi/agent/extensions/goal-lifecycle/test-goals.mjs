@@ -1018,6 +1018,132 @@ test("plan tool validates approval provenance and rejects stale revisions", asyn
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
+for (const retiredState of ["deferred", "superseded"]) {
+  test(`automatic next actions skip ${retiredState} plans without hiding their tasks`, async () => {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      let plan = draftPlan(goal.id);
+      const retired = progressHelpers.addGoalTask(goal.id, "Retired research", "user", plan.phases[0].id, plan.revision).tasks[0];
+      plan = changePlan(plan, { action: "set_state", state: retiredState });
+      const added = progressHelpers.addGoalTasks(goal.id, [{ text: "Current fix" }, { text: "Verify fix" }], "agent");
+      const [current, verify] = added.tasks.slice(1);
+      let progress = progressHelpers.updateGoalTask(goal.id, current.id, "in_progress");
+      assert.equal(progress.nextAction, verify.text);
+      const result = await app.tools.get("goal_progress").execute("complete-fix", { action: "complete_task", task: current.id }, undefined, undefined, app.ctx);
+      progress = progressHelpers.readGoalProgress(goal.id);
+      assert.equal(progress.nextAction, verify.text);
+      assert.deepEqual(progress.tasks[0], retired);
+      assert.equal(planHelpers.readGoalPlans(goal.id).find((item) => item.id === plan.id).state, retiredState);
+      assert.doesNotMatch(result.content[0].text, /nextAction: Retired research/);
+      progress = progressHelpers.updateGoalTask(goal.id, verify.id, "completed");
+      assert.equal(progress.nextAction, undefined);
+      assert.equal(progress.tasks[0].state, "pending");
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("automatic next actions skip deferred phases inside an active plan", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const retired = progressHelpers.addGoalTask(goal.id, "Deferred phase task", "user", plan.phases[0].id, plan.revision).tasks[0];
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "deferred", note: "Retired experiment" } });
+    plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
+    const progress = progressHelpers.addGoalTasks(goal.id, [{ text: "Current fix" }, { text: "Next fix" }], "agent");
+    const done = progressHelpers.updateGoalTask(goal.id, progress.tasks[1].id, "completed");
+    assert.equal(done.nextAction, "Next fix");
+    assert.deepEqual(done.tasks[0], retired);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("bulk additions select only eligible new tasks and preserve explicit summaries", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = changePlan(draftPlan(goal.id), { action: "set_state", state: "deferred" });
+    let progress = progressHelpers.addGoalTask(goal.id, "Retired only", "user", plan.phases[0].id, plan.revision);
+    assert.equal(progress.nextAction, undefined);
+    progress = progressHelpers.addGoalTasks(goal.id, [
+      { text: "More retired work", phaseId: plan.phases[0].id, planRevision: plan.revision },
+      { text: "New standalone work" },
+    ], "agent");
+    assert.equal(progress.nextAction, "New standalone work");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "Explicit next action" });
+    progress = progressHelpers.addGoalTask(goal.id, "Another task", "agent");
+    assert.equal(progress.nextAction, "Explicit next action");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "" });
+    progress = progressHelpers.addGoalTask(goal.id, "Newest task", "agent");
+    assert.equal(progress.nextAction, "Newest task", "adding still selects from the new batch only");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("removal and reopening do not automatically suggest deferred work", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const retired = progressHelpers.addGoalTask(goal.id, "Retired task", "user", plan.phases[0].id, plan.revision).tasks[0];
+    plan = changePlan(plan, { action: "set_state", state: "deferred" });
+    let progress = progressHelpers.addGoalTasks(goal.id, [{ text: "Remove me" }, { text: "Remaining work" }], "agent");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "Remove me" });
+    progress = progressHelpers.removeGoalTask(goal.id, progress.tasks[1].id);
+    assert.equal(progress.nextAction, "Remaining work");
+    progressHelpers.updateGoalTask(goal.id, retired.id, "completed");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "" });
+    progress = progressHelpers.updateGoalTask(goal.id, retired.id, "pending");
+    assert.notEqual(progress.nextAction, retired.text);
+    assert.equal(progress.tasks[0].state, "pending", "explicit reopening still preserves the task");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "Explicit review" });
+    progress = progressHelpers.removeGoalTask(goal.id, progress.tasks[1].id);
+    assert.equal(progress.nextAction, "Explicit review");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("automatic selection rechecks current state and preserves eligible reopening behavior", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const linked = progressHelpers.addGoalTask(goal.id, "Temporarily deferred", "user", plan.phases[0].id, plan.revision).tasks[0];
+    plan = changePlan(plan, { action: "set_state", state: "deferred" });
+    const tasks = progressHelpers.addGoalTasks(goal.id, [{ text: "Earlier standalone" }, { text: "Reopened standalone" }], "agent").tasks;
+    progressHelpers.updateGoalTask(goal.id, tasks[2].id, "completed");
+    progressHelpers.setGoalProgressSummary(goal.id, { nextAction: "" });
+    let progress = progressHelpers.updateGoalTask(goal.id, tasks[2].id, "pending");
+    assert.equal(progress.nextAction, tasks[2].text, "reopening still prefers the reopened task");
+    plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
+    progress = progressHelpers.updateGoalTask(goal.id, tasks[2].id, "completed");
+    assert.equal(progress.nextAction, linked.text, "reactivated plan is eligible again");
+    assert.deepEqual(progress.tasks[0], linked);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const [planState, phaseState, eligible] of [
+  ["draft", "pending", true], ["active", "pending", true], ["active", "in_progress", true],
+  ["active", "blocked", true], ["active", "deferred", false], ["active", "completed", false],
+  ["deferred", "pending", false], ["superseded", "pending", false], ["completed", "pending", false],
+]) {
+  test(`automatic selection state policy: ${planState}/${phaseState}`, async () => {
+    const app = fixture();
+    try {
+      const goal = await attach(app), plan = draftPlan(goal.id);
+      const linked = progressHelpers.addGoalTask(goal.id, "Linked candidate", "user", plan.phases[0].id, plan.revision).tasks[0];
+      const added = progressHelpers.addGoalTasks(goal.id, [{ text: "Standalone candidate" }, { text: "Finishing task" }], "agent");
+      // Include legacy inconsistent completed rows that normal mutation guards now prevent.
+      const db = openWorkflowDatabase();
+      try {
+        db.prepare("UPDATE goal_plans SET state = ? WHERE id = ?").run(planState, plan.id);
+        db.prepare("UPDATE goal_plan_phases SET state = ? WHERE id = ?").run(phaseState, plan.phases[0].id);
+      } finally { db.close(); }
+      const progress = progressHelpers.updateGoalTask(goal.id, added.tasks[2].id, "completed");
+      assert.equal(progress.nextAction, eligible ? linked.text : "Standalone candidate");
+      assert.deepEqual(progress.tasks.slice(0, 2), added.tasks.slice(0, 2));
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
 test("phase links are transactional and completion does not hide future scope", async () => {
   const app = fixture();
   try {
