@@ -57,7 +57,7 @@ The SQLite ledger is canonical. Phases and tasks are projected to cmux's native 
 
 `goal_plan` adds the missing goal → plan → phases → tasks layer. A plan stores its scope, approach, constraints, acceptance criteria, risks, optional design details, and stable ordered phases with dependencies. Simple goals can still use standalone tasks.
 
-- Actions: `list`, `show`, `create`, `update`, `add_phase`, `update_phase`, `set_state`, and `revisions`.
+- Actions: `list`, `show`, `create`, `update`, `add_phase`, `update_phase`, `set_state`, `batch`, and `revisions`.
 - Plan states: `draft`, `active`, `deferred`, `completed`, `superseded`. At most one plan is active per goal, enforced by SQLite. Activating another requires explicitly deferring or superseding the current plan.
 - Phase states: `pending`, `in_progress`, `blocked`, `completed`, `deferred`. Dependencies must be acyclic and completed before a dependent phase starts or completes. Only one phase per plan can be in progress.
 - Existing-plan writes require `expectedRevision` and a concise `reason`. Transactions reject stale updates. The latest 20 revision snapshots retain source session/entry references; task progress is stored separately, not rolled back by plan reads.
@@ -69,6 +69,29 @@ The SQLite ledger is canonical. Phases and tasks are projected to cmux's native 
 Plan mutations also return change receipts: plan ID/revision/state, changed fields and phases with full IDs, approval-source/approval-clearing notices, and the supplied reason. Changed content values are preserved in full, including permission changes wherever written. Creating or replacing an entire plan is intentionally larger; only unrelated existing content is omitted. `show` and retained revision reads remain full, and cmux still renders the full canonical plan. No saved history is rewritten and no execution is cached. Synthetic long-ledger tests reduced a routine progress response from 7,104 to 153 bytes and a phase update from 10,908 to 191 bytes; these are output-only fixture measurements, not whole-request savings.
 
 `/plan` remains optional exploration mode, but attached goals use `goal_plan` instead of a temporary Markdown authority. Agent-managed saving happens during normal conversation; no manual save or handoff command is required. Full plan text can be viewed as Markdown, but SQLite is the only editable runtime authority.
+
+### Atomic plan batches
+
+Use `batch` for related mutations of **one existing plan**:
+
+```json
+{
+  "action": "batch",
+  "plan": "plan-id",
+  "expectedRevision": 7,
+  "reason": "Tests passed; proceed to source retrieval",
+  "operations": [
+    { "action": "update_phase", "phase": "1", "phaseData": { "state": "completed", "note": "Local regressions passed" } },
+    { "action": "update_phase", "phase": "2", "phaseData": { "state": "in_progress" } }
+  ]
+}
+```
+
+A batch contains 1–20 ordered `update`, `add_phase`, `update_phase`, or `set_state` operations. It checks the starting revision once, runs in one SQLite transaction, and saves **one** revision/snapshot and one net-change receipt. Any invalid operation, intermediate state, storage failure or stale revision rolls back the entire batch. Only successful commits refresh projections, once; a projection warning is not permission to replay a committed batch.
+
+Normal guards apply after **each** operation: complete/pause the current phase before starting another, satisfy dependencies and linked tasks before completion, and reopen final plans as draft before editing. Newly added phases can be referenced by their 1-based number in later operations. Forward references to phases not yet added are unsupported. Scope edits still clear approval; put activation **after** all scope edits, with `approvalEntryId` on the activation operation. The tool verifies branch/user provenance, not the meaning of approval. Approval records the final batch revision.
+
+`plan`, `expectedRevision` and one shared `reason` belong at the top level; mutation fields belong inside operations. Nested batches, reads, creation, cross-plan operations and task mutations are not supported. Existing single-operation calls remain compatible and use the same mutation implementation. Batch snapshots retain the final state and shared reason, not a separate history of intermediate operations.
 
 ### Native Markdown viewer
 

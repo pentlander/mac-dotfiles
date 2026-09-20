@@ -962,6 +962,168 @@ async function planTool(app, params) {
   return app.tools.get("goal_plan").execute("plan-call", params, undefined, undefined, app.ctx);
 }
 
+function planSnapshot(goalId) {
+  const db = openWorkflowDatabase();
+  try {
+    return {
+      plans: planHelpers.readGoalPlans(goalId),
+      revisions: db.prepare("SELECT * FROM goal_plan_revisions ORDER BY plan_id, revision").all(),
+      links: db.prepare("SELECT * FROM goal_task_phases ORDER BY task_id").all(),
+    };
+  } finally { db.close(); }
+}
+
+async function batchTool(app, plan, operations, extra = {}) {
+  return planTool(app, { action: "batch", plan: plan.id, expectedRevision: plan.revision,
+    operations, reason: "Related verified changes", ...extra });
+}
+
+test("plan batch completes a phase and starts its successor in one revision and projection", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "in_progress" } });
+    let projections = 0;
+    planHelpers.registerGoalPlans({ registerTool: (tool) => app.tools.set(tool.name, tool) }, () => goal, async () => { projections++; return ""; });
+    const result = await batchTool(app, plan, [
+      { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Local tests passed" } },
+      { action: "update_phase", phase: "2", phaseData: { state: "in_progress" } },
+    ]);
+    const saved = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(saved.revision, plan.revision + 1);
+    assert.equal(saved.phases[0].state, "completed");
+    assert.equal(saved.phases[1].state, "in_progress");
+    assert.equal(saved.state, "draft");
+    assert.equal(projections, 1);
+    assert.equal(result.details.operationCount, 2);
+    assert.equal(result.details.committed, true);
+    assert.equal(planSnapshot(goal.id).revisions.length, 3);
+    assert.match(result.content[0].text, /Saved goal_plan batch/);
+    assert.match(result.content[0].text, /Local tests passed/);
+    assert.doesNotMatch(result.content[0].text, /No manual handoff/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const [label, operations, extra, pattern] of [
+  ["empty", [], {}, /1–20/],
+  ["oversized", Array.from({ length: 21 }, () => ({ action: "update", content: { risks: "x" } })), {}, /1–20/],
+  ["stale", [{ action: "update", content: { risks: "x" } }], { expectedRevision: 100 }, /revision conflict/],
+  ["mixed top-level fields", [{ action: "update", content: { risks: "x" } }], { state: "active" }, /inside batch/],
+  ["missing approval", [{ action: "update", content: { risks: "x" } }, { action: "set_state", state: "active" }], {}, /Approval/],
+  ["assistant approval", [{ action: "set_state", state: "active", approvalEntryId: "assistant-entry" }], {}, /Approval/],
+  ["nested batch", [{ action: "batch", operations: [] }], {}, /Batch operations/],
+  ["other plan", [{ action: "update", plan: "other", content: { risks: "x" } }], {}, /Batch operations/],
+  ["ignored fields", [{ action: "update", state: "active", content: { risks: "x" } }], {}, /Batch operations/],
+  ["invalid final phase", [{ action: "update", content: { risks: "x" } }, { action: "update_phase", phase: "missing", phaseData: { note: "x" } }], {}, /No unique phase/],
+  ["dependency order", [{ action: "update_phase", phase: "2", phaseData: { state: "in_progress" } }, { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Too late" } }], {}, /dependencies first/],
+  ["cycle", [{ action: "update", content: { risks: "x" } }, { action: "update_phase", phase: "1", phaseData: { dependencies: ["2"] } }], {}, /cycle/],
+  ["completion evidence", [{ action: "update", content: { risks: "x" } }, { action: "update_phase", phase: "1", phaseData: { state: "completed" } }], {}, /evidence/],
+  ["premature completion", [{ action: "update", content: { risks: "x" } }, { action: "set_state", state: "completed" }], {}, /Every phase/],
+  ["invalid revision reason", [{ action: "update", content: { risks: "x" } }], { reason: "" }, /revision reason/],
+]) {
+  test(`plan batch rolls back everything: ${label}`, async () => {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      const plan = draftPlan(goal.id);
+      const before = planSnapshot(goal.id);
+      app.cmuxCalls.length = 0;
+      await assert.rejects(batchTool(app, plan, operations, extra), pattern);
+      assert.deepEqual(planSnapshot(goal.id), before);
+      assert.equal(app.cmuxCalls.length, 0);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("plan batch activation follows the last scope edit and records the committed revision", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    await batchTool(app, plan, [
+      { action: "update", content: { approach: "Approved revised approach" } },
+      { action: "add_phase", phaseData: { title: "Fourth", acceptance: "Verified", dependencies: ["3"] } },
+      { action: "update_phase", phase: "4", phaseData: { note: "Newly added by number" } },
+      { action: "set_state", state: "active", approvalEntryId: "latest" },
+    ]);
+    plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.state, "active");
+    assert.equal(plan.approval.revision, plan.revision);
+    assert.equal(plan.approval.entryId, "approval-entry");
+    assert.equal(plan.phases[3].note, "Newly added by number");
+    assert.deepEqual(plan.phases[3].dependencies, [plan.phases[2].id]);
+    await batchTool(app, plan, [
+      { action: "set_state", state: "active", approvalEntryId: "approval-entry" },
+      { action: "update", content: { scope: "Changed after approval" } },
+    ]);
+    plan = planHelpers.readGoalPlans(goal.id)[0];
+    assert.equal(plan.state, "draft");
+    assert.equal(plan.approval, undefined);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan batches retain linked-task, active-plan, terminal-state and in-progress guards", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const task = progressHelpers.addGoalTask(goal.id, "Not done", "user", plan.phases[0].id, plan.revision).tasks[0];
+    const before = planSnapshot(goal.id);
+    await assert.rejects(batchTool(app, plan, [
+      { action: "update", content: { risks: "Must roll back" } },
+      { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Not true" } },
+    ]), /linked tasks/);
+    assert.deepEqual(planSnapshot(goal.id), before);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks[0].id, task.id);
+    let other = changePlan(draftPlan(goal.id), { action: "set_state", state: "active", approval: planSource });
+    await assert.rejects(batchTool(app, plan, [{ action: "set_state", state: "active", approvalEntryId: "latest" }]), /active plan/);
+    other = changePlan(other, { action: "set_state", state: "superseded" });
+    await assert.rejects(batchTool(app, other, [{ action: "update", content: { risks: "x" } }]), /Reopen/);
+    await batchTool(app, other, [
+      { action: "set_state", state: "draft" }, { action: "update", content: { risks: "Reopened explicitly" } },
+    ]);
+    plan = changePlan(plan, { action: "update_phase", phase: "2", phaseData: { dependencies: [] } });
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "in_progress" } });
+    await assert.rejects(batchTool(app, plan, [
+      { action: "update_phase", phase: "2", phaseData: { state: "in_progress" } },
+      { action: "update_phase", phase: "1", phaseData: { state: "pending" } },
+    ]), /Finish or pause/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan batch rolls back database writes when snapshot insertion fails", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    const before = planSnapshot(goal.id);
+    const db = openWorkflowDatabase();
+    db.exec("CREATE TRIGGER reject_revision BEFORE INSERT ON goal_plan_revisions BEGIN SELECT RAISE(ABORT, 'snapshot failure'); END");
+    db.close();
+    await assert.rejects(batchTool(app, plan, [
+      { action: "update", content: { risks: "Must not persist" } },
+      { action: "add_phase", phaseData: { title: "Must not persist", acceptance: "Test" } },
+    ]), /snapshot failure/);
+    assert.deepEqual(planSnapshot(goal.id), before);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan batch commits despite projection failure and rejects replay of the stale revision", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    planHelpers.registerGoalPlans({ registerTool: (tool) => app.tools.set(tool.name, tool) }, () => goal, async () => { throw Error("offline"); });
+    const operations = [{ action: "update", content: { risks: "Saved once" } }];
+    const result = await batchTool(app, plan, operations);
+    assert.equal(result.details.committed, true);
+    assert.match(result.content[0].text, /projection refresh failed/);
+    await assert.rejects(batchTool(app, plan, operations), /revision conflict/);
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].revision, 2);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("v4 migration preserves existing task IDs and is repeatable", async () => {
   const app = fixture();
   try {

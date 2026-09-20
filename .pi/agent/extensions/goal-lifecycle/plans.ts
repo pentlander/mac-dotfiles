@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import type { GoalRecord } from "./registry.js";
 import { planReceipt, projectionWarning } from "./receipts.js";
@@ -52,6 +52,7 @@ const LIMITS: Record<keyof PlanContent, number> = {
 const MAX_PLANS = 5;
 const MAX_PHASES = 12;
 const MAX_REVISIONS = 20;
+const MAX_OPERATIONS = 20;
 
 function text(value: unknown, limit: number, label: string, required = false): string {
   if (typeof value !== "string") throw new Error(`${label} must be text`);
@@ -204,11 +205,27 @@ export type PlanChange =
   | { action: "set_state"; state: PlanState; approval?: PlanSource };
 
 export function changeGoalPlan(goalId: string, selector: string | undefined, expectedRevision: number, change: PlanChange, source: PlanSource, reason: string): GoalPlan {
+  return changeGoalPlanBatch(goalId, selector, expectedRevision, [change], source, reason);
+}
+
+/** Apply in order, validate every intermediate state, and save exactly one revision. */
+export function changeGoalPlanBatch(goalId: string, selector: string | undefined, expectedRevision: number, changes: PlanChange[], source: PlanSource, reason: string): GoalPlan {
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > MAX_OPERATIONS) {
+    throw new Error(`batch requires 1–${MAX_OPERATIONS} operations`);
+  }
   return transact((db) => {
     const plan = resolvePlan(plansFromDatabase(db, goalId), selector);
     if (!Number.isInteger(expectedRevision) || expectedRevision !== plan.revision) {
       throw new Error(`Plan revision conflict: expected ${expectedRevision}, current ${plan.revision}. Read the plan before retrying.`);
     }
+    for (const change of changes) applyPlanChange(db, plan, change, reason);
+    plan.revision++;
+    plan.updatedAt = new Date().toISOString();
+    return savePlan(db, plan, source, reason);
+  });
+}
+
+function applyPlanChange(db: DatabaseSync, plan: GoalPlan, change: PlanChange, reason: string): void {
     if (["completed", "superseded"].includes(plan.state) && !(change.action === "set_state" && change.state === "draft")) {
       throw new Error("Reopen this plan as a draft before changing it");
     }
@@ -242,11 +259,11 @@ export function changeGoalPlan(goalId: string, selector: string | undefined, exp
         phase.state = input.state;
       }
       scopeChanged = input.title !== undefined || input.acceptance !== undefined || input.dependencies !== undefined;
-    } else {
+    } else if (change.action === "set_state") {
       if (change.state === "active") {
         if (!change.approval) throw new Error("Activation requires a user approval source reference");
         if (!plan.phases.length || !plan.content.acceptance) throw new Error("Activation requires phases and plan acceptance criteria");
-        const other = db.prepare("SELECT id FROM goal_plans WHERE goal_id = ? AND state = 'active' AND id != ?").get(goalId, plan.id);
+        const other = db.prepare("SELECT id FROM goal_plans WHERE goal_id = ? AND state = 'active' AND id != ?").get(plan.goalId, plan.id);
         if (other) throw new Error("Defer or supersede the active plan explicitly before activating another");
         plan.approval = { ...change.approval, revision: plan.revision + 1 };
       }
@@ -256,15 +273,14 @@ export function changeGoalPlan(goalId: string, selector: string | undefined, exp
       plan.state = change.state;
       if (change.state === "draft") plan.approval = undefined;
       plan.note = text(reason, 400, "plan transition reason", true);
+    } else {
+      throw new Error("Unsupported plan mutation");
     }
     if (scopeChanged) {
       plan.approval = undefined;
       if (plan.state === "active") plan.state = "draft";
     }
-    plan.revision++;
-    plan.updatedAt = new Date().toISOString();
-    return savePlan(db, plan, source, reason);
-  });
+    validatePlan(plan);
 }
 
 // Task links use the same transaction as task creation/reassignment and a plan revision guard.
@@ -347,8 +363,54 @@ const PhaseSchema = Type.Object({
   dependencies: Type.Optional(Type.Array(Type.String(), { maxItems: MAX_PHASES })),
   state: Type.Optional(StringEnum(PHASE_STATES)), note: Type.Optional(Type.String()),
 });
+const OperationSchema = Type.Object({
+  action: StringEnum(["update", "add_phase", "update_phase", "set_state"] as const),
+  content: Type.Optional(ContentSchema),
+  phase: Type.Optional(Type.String()),
+  phaseData: Type.Optional(PhaseSchema),
+  state: Type.Optional(StringEnum(PLAN_STATES)),
+  approvalEntryId: Type.Optional(Type.String({ description: "User approval on this branch, or 'latest'; required for activation." })),
+}, { additionalProperties: false });
+
+function planChange(input: Static<typeof OperationSchema>, ctx: ExtensionContext, source: PlanSource): PlanChange {
+  if (input.action === "set_state") {
+    if (!input.state) throw new Error("set_state requires state");
+    let approval: PlanSource | undefined;
+    if (input.state === "active") {
+      const branch = ctx.sessionManager.getBranch();
+      const entry = input.approvalEntryId === "latest"
+        ? [...branch].reverse().find((entry) => entry.type === "message" && entry.message.role === "user")
+        : branch.find((entry) => entry.id === input.approvalEntryId);
+      if (!entry || entry.type !== "message" || entry.message.role !== "user") throw new Error("Approval must reference a user message on this session branch");
+      approval = { sessionId: source.sessionId, entryId: entry.id };
+    }
+    return { action: "set_state", state: input.state, approval };
+  }
+  if (input.action === "update") return { action: "update", content: input.content ?? {} };
+  if (input.action === "add_phase") {
+    if (input.phaseData?.state !== undefined || input.phaseData?.note !== undefined) throw new Error("New phases start pending; update their status explicitly afterward");
+    return { action: "add_phase", phaseData: {
+      title: input.phaseData?.title ?? "", acceptance: input.phaseData?.acceptance ?? "", dependencies: input.phaseData?.dependencies,
+    } };
+  }
+  if (input.action === "update_phase") return { action: "update_phase", phase: input.phase ?? "", phaseData: input.phaseData ?? {} };
+  throw new Error("Unsupported plan mutation");
+}
+
+function batchChange(input: Static<typeof OperationSchema>, ctx: ExtensionContext, source: PlanSource): PlanChange {
+  const fields = {
+    update: ["content"], add_phase: ["phaseData"], update_phase: ["phase", "phaseData"], set_state: ["state", "approvalEntryId"],
+  } as const;
+  const allowed: readonly string[] | undefined = fields[input?.action];
+  if (!allowed || Object.keys(input).some((key) => key !== "action" && !allowed.includes(key))) {
+    throw new Error("Batch operations accept only fields for their mutation; no nested batches or cross-plan operations");
+  }
+  return planChange(input, ctx, source);
+}
+
 const PlanParams = Type.Object({
-  action: StringEnum(["list", "show", "create", "update", "add_phase", "update_phase", "set_state", "revisions"] as const),
+  action: StringEnum(["list", "show", "create", "update", "add_phase", "update_phase", "set_state", "revisions", "batch"] as const),
+  operations: Type.Optional(Type.Array(OperationSchema, { minItems: 1, maxItems: MAX_OPERATIONS, description: "For batch: ordered single-plan mutations, all committed as one revision or none. Use top-level plan/expectedRevision/reason only; activation approval belongs on its operation. Newly added phases can be referenced by number in later operations." })),
   plan: Type.Optional(Type.String({ description: "Plan ID or unique prefix; defaults to the active or sole plan." })),
   expectedRevision: Type.Optional(Type.Integer({ minimum: 1, description: "Required for mutations of an existing plan." })),
   content: Type.Optional(ContentSchema),
@@ -367,15 +429,20 @@ const PlanParams = Type.Object({
 export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: ExtensionContext) => GoalRecord | null, afterMutation: (goal: GoalRecord) => Promise<string>): void {
   pi.registerTool({
     name: "goal_plan", label: "Goal plan",
-    description: "Read and maintain SQLite-backed plans, approach, constraints, success criteria, phases, and bounded revision history. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan. Mutations return compact change receipts; show reads the full plan.",
+    description: "Read and maintain SQLite-backed plans, approach, constraints, success criteria, phases, and bounded revision history. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan. Mutations return compact change receipts; show reads the full plan. Use batch for 1–20 related single-plan mutations: one revision check, transaction, snapshot and receipt; any failure rolls back all operations.",
     promptSnippet: "Maintain durable goal plans and phases",
     promptGuidelines: [
       "Use goal_plan to persist agreed approaches and unfinished phases during ordinary work, not just flat tasks. Read full plan details before acting when the brief abbreviates constraints.",
+      "Use goal_plan batch for related single-plan updates instead of repeated calls. Operations run in order with normal guards; complete or pause a phase before starting its successor. Any error leaves the entire batch uncommitted.",
       "Use goal_plan revisions with concise visible outcomes only; never save private reasoning, credentials, prompts, commands, or raw tool output. Draft storage is not user approval.",
       "goal_plan scope edits return active plans to draft; reactivation requires actual approval. Record deferral reasons instead of dropping unfinished scope. Publishing/destructive operations retain their separate permission gates.",
     ],
     parameters: PlanParams,
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      if (params.action === "batch" && [params.content, params.phases, params.phase, params.phaseData, params.state, params.approvalEntryId, params.revision].some((value) => value !== undefined)) {
+        throw new Error("Put mutation fields inside batch operations; use top-level plan, expectedRevision and reason only");
+      }
+      if (params.action !== "batch" && params.operations !== undefined) throw new Error("operations requires action batch");
       const goal = resolveGoal(ctx);
       if (!goal) throw new Error("No goal attached. Use /goal first.");
       const plans = readGoalPlans(goal.id);
@@ -404,37 +471,18 @@ export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: Extension
           title: phase.title ?? "", acceptance: phase.acceptance ?? "", dependencies: phase.dependencies,
         })), source);
       } else {
-        let change: PlanChange;
-        if (params.action === "set_state") {
-          if (!params.state) throw new Error("set_state requires state");
-          let approval: PlanSource | undefined;
-          if (params.state === "active") {
-            const branch = ctx.sessionManager.getBranch();
-            const entry = params.approvalEntryId === "latest"
-              ? [...branch].reverse().find((entry) => entry.type === "message" && entry.message.role === "user")
-              : branch.find((entry) => entry.id === params.approvalEntryId);
-            if (!entry || entry.type !== "message" || entry.message.role !== "user") throw new Error("Approval must reference a user message on this session branch");
-            approval = { sessionId: source.sessionId, entryId: entry.id };
-          }
-          change = { action: "set_state", state: params.state, approval };
-        } else if (params.action === "update") {
-          change = { action: "update", content: params.content ?? {} };
-        } else if (params.action === "add_phase") {
-          if (params.phaseData?.state !== undefined || params.phaseData?.note !== undefined) throw new Error("New phases start pending; update their status explicitly afterward");
-          change = { action: "add_phase", phaseData: {
-            title: params.phaseData?.title ?? "", acceptance: params.phaseData?.acceptance ?? "", dependencies: params.phaseData?.dependencies,
-          } };
-        } else {
-          change = { action: "update_phase", phase: params.phase ?? "", phaseData: params.phaseData ?? {} };
-        }
-        plan = changeGoalPlan(goal.id, params.plan, params.expectedRevision ?? NaN, change, source, params.reason ?? "");
+        const changes = params.action === "batch"
+          ? (params.operations ?? []).map((operation) => batchChange(operation, ctx, source))
+          : [planChange({ ...params, action: params.action }, ctx, source)];
+        plan = changeGoalPlanBatch(goal.id, params.plan, params.expectedRevision ?? NaN, changes, source, params.reason ?? "");
       }
       let warning: string;
       try { warning = await afterMutation(goal); }
       catch { warning = "Plan projection refresh failed; inspect the saved plan before any further mutation."; }
       return {
         content: [{ type: "text", text: `${planReceipt(params.action, before, plan, params.reason)}${projectionWarning(warning)}` }],
-        details: { planId: plan.id, revision: plan.revision, state: plan.state, committed: true },
+        details: { planId: plan.id, revision: plan.revision, state: plan.state, committed: true,
+          ...(params.action === "batch" ? { operationCount: params.operations!.length } : {}) },
       };
     },
   });
