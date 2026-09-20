@@ -1144,6 +1144,104 @@ for (const [planState, phaseState, eligible] of [
   });
 }
 
+test("goal context separates deferred work without changing the ledger or full show", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const retired = progressHelpers.addGoalTask(goal.id, "Preserved research task", "user", plan.phases[0].id, plan.revision).tasks[0];
+    progressHelpers.updateGoalTask(goal.id, retired.id, "in_progress");
+    plan = changePlan(plan, { action: "set_state", state: "deferred" });
+    progressHelpers.setGoalProgressSummary(goal.id, { currentStep: "", nextAction: "" });
+    const before = progressHelpers.readGoalProgress(goal.id);
+    const full = progressHelpers.formatGoalProgress(goal, before);
+    let context = await app.events.get("context")({ messages: [] }, app.ctx);
+    const body = context.messages.at(-1).content;
+    assert.match(body, /Current work: none pending/);
+    assert.match(body, /Deferred\/retired work: 1 unfinished task/);
+    assert.ok(body.indexOf(retired.text) > body.indexOf("Deferred/retired work:"));
+    assert.doesNotMatch(body, /Open tasks/);
+    assert.match(body, /0\/1 completed/);
+    assert.deepEqual(progressHelpers.readGoalProgress(goal.id), before);
+    assert.equal(progressHelpers.formatGoalProgress(goal, progressHelpers.readGoalProgress(goal.id)), full);
+    plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
+    context = await app.events.get("context")({ messages: context.messages }, app.ctx);
+    assert.equal(context.messages.filter((message) => message.customType === "goal-working-state").length, 1);
+    assert.match(context.messages.at(-1).content, /Current work: 1 unfinished task/);
+    assert.match(context.messages.at(-1).content, /Deferred\/retired work: 0 unfinished task/);
+    assert.equal(app.ctx.sessionManager.getEntries().length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const [planState, phaseState, deferred] of [
+  ["draft", "pending", false], ["active", "blocked", false], ["active", "deferred", true],
+  ["deferred", "in_progress", true], ["superseded", "pending", true],
+  ["completed", "pending", true], ["active", "completed", true],
+]) {
+  test(`goal context task grouping: ${planState}/${phaseState}`, async () => {
+    const app = fixture();
+    try {
+      const goal = await attach(app), plan = draftPlan(goal.id);
+      const task = progressHelpers.addGoalTask(goal.id, "Linked unfinished task", "user", plan.phases[0].id, plan.revision).tasks[0];
+      progressHelpers.addGoalTask(goal.id, "Standalone unfinished task", "agent");
+      const db = openWorkflowDatabase();
+      try {
+        db.prepare("UPDATE goal_plans SET state = ? WHERE id = ?").run(planState, plan.id);
+        db.prepare("UPDATE goal_plan_phases SET state = ? WHERE id = ?").run(phaseState, plan.phases[0].id);
+      } finally { db.close(); }
+      const context = await app.events.get("context")({ messages: [] }, app.ctx);
+      const body = context.messages.at(-1).content.split("## Durable plans")[0];
+      assert.match(body, new RegExp(`Current work: ${deferred ? 1 : 2} unfinished task`));
+      assert.match(body, new RegExp(`Deferred/retired work: ${deferred ? 1 : 0} unfinished task`));
+      const row = body.indexOf(`[ ] ${task.text}`), boundary = body.indexOf("Deferred/retired work:");
+      assert.ok(deferred ? row > boundary : row < boundary);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("goal context shares twelve task rows across groups and prioritizes current work", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    progressHelpers.addGoalTasks(goal.id, Array.from({ length: 15 }, (_, i) => ({ text: `Deferred ${i}` })), "user", { phaseId: plan.phases[0].id, planRevision: plan.revision });
+    plan = changePlan(plan, { action: "set_state", state: "deferred" });
+    let progress = progressHelpers.addGoalTasks(goal.id, Array.from({ length: 3 }, (_, i) => ({ text: `Current ${i}` })), "agent");
+    progressHelpers.updateGoalTask(goal.id, progress.tasks.at(-1).id, "in_progress");
+    let context = await app.events.get("context")({ messages: [] }, app.ctx);
+    let body = context.messages.at(-1).content.split("## Durable plans")[0];
+    assert.equal(body.split("\n").filter((line) => /^\[[ >]\] /.test(line)).length, 12);
+    assert.match(body, /Current work: 3 unfinished tasks/);
+    assert.match(body, /Deferred\/retired work: 15 unfinished tasks/);
+    assert.ok(body.indexOf("[>] Current 2") < body.indexOf("[ ] Current 0"));
+    assert.ok(body.indexOf("[ ] Current 1") < body.indexOf("[ ] Deferred 0"));
+    assert.match(body, /6 unfinished tasks omitted/);
+    progressHelpers.addGoalTasks(goal.id, Array.from({ length: 10 }, (_, i) => ({ text: `More current ${i}` })), "agent");
+    context = await app.events.get("context")({ messages: context.messages }, app.ctx);
+    body = context.messages.at(-1).content.split("## Durable plans")[0];
+    assert.equal(body.split("\n").filter((line) => /^\[[ >]\] /.test(line)).length, 12);
+    assert.doesNotMatch(body, /\[ \] Deferred /);
+    assert.match(body, /Deferred\/retired work: 15 unfinished tasks/);
+    assert.match(body, /16 unfinished tasks omitted/);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 28);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal context counts completed tasks without listing them as unfinished work", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const task = progressHelpers.addGoalTask(goal.id, "Completed task", "agent").tasks[0];
+    progressHelpers.updateGoalTask(goal.id, task.id, "completed");
+    const context = await app.events.get("context")({ messages: [] }, app.ctx);
+    const body = context.messages.at(-1).content;
+    assert.match(body, /1\/1 completed/);
+    assert.match(body, /Current work: none pending/);
+    assert.match(body, /Deferred\/retired work: 0 unfinished tasks/);
+    assert.doesNotMatch(body, /\[[ >]\] Completed task/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("phase links are transactional and completion does not hide future scope", async () => {
   const app = fixture();
   try {

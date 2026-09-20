@@ -6,7 +6,7 @@ import { Type, type Static } from "typebox";
 import { openWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import type { CmuxTransport } from "../../lib/cmux-rpc.js";
 import type { GoalRecord } from "./registry.js";
-import { formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans } from "./plans.js";
+import { formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans, type GoalPlan } from "./plans.js";
 import { openGoalPlanView, refreshGoalPlanViews } from "./plan-view.js";
 import { readGoalFindings } from "./history-store.js";
 import { progressReceipt, projectionWarning } from "./receipts.js";
@@ -215,12 +215,17 @@ function resolveTask(progress: GoalProgress, selector: string): GoalTask {
   return matches[0]!;
 }
 
+function isInactiveTaskScope(planState: string, phaseState: string): boolean {
+  return ["deferred", "superseded", "completed"].includes(planState) || ["deferred", "completed"].includes(phaseState);
+}
+
 function firstSuggestedTask(db: DatabaseSync, goalId: string, candidates: GoalTask[]): GoalTask | undefined {
   // Filter suggestions, not the ledger: deferred work must remain visible and recoverable.
-  const excluded = new Set((db.prepare(`SELECT l.task_id FROM goal_task_phases l
+  const scopes = db.prepare(`SELECT l.task_id, p.state AS plan_state, f.state AS phase_state FROM goal_task_phases l
     JOIN goal_plan_phases f ON f.id = l.phase_id JOIN goal_plans p ON p.id = f.plan_id
-    WHERE l.goal_id = ? AND (p.state IN ('deferred', 'superseded', 'completed')
-      OR f.state IN ('deferred', 'completed'))`).all(goalId) as Row[]).map((row) => String(row.task_id)));
+    WHERE l.goal_id = ?`).all(goalId) as Row[];
+  const excluded = new Set(scopes.filter((row) => isInactiveTaskScope(String(row.plan_state), String(row.phase_state)))
+    .map((row) => String(row.task_id)));
   return candidates.find((task) => task.state === "pending" && !excluded.has(task.id));
 }
 
@@ -389,7 +394,17 @@ function hasProgress(progress: GoalProgress): boolean {
   );
 }
 
-function goalProgressBrief(goal: GoalRecord, progress: GoalProgress): string {
+function goalProgressBrief(goal: GoalRecord, progress: GoalProgress, plans: GoalPlan[]): string {
+  const inactivePhases = new Set(plans.flatMap((plan) => plan.phases
+    .filter((phase) => isInactiveTaskScope(plan.state, phase.state)).map((phase) => phase.id)));
+  const unfinished = progress.tasks.filter((task) => task.state !== "completed")
+    .sort((a, b) => Number(b.state === "in_progress") - Number(a.state === "in_progress"));
+  const current = unfinished.filter((task) => !task.phaseId || !inactivePhases.has(task.phaseId));
+  const deferred = unfinished.filter((task) => task.phaseId && inactivePhases.has(task.phaseId));
+  const currentRows = current.slice(0, 12);
+  const deferredRows = deferred.slice(0, 12 - currentRows.length);
+  const omitted = unfinished.length - currentRows.length - deferredRows.length;
+  const taskRow = (task: GoalTask) => `[${task.state === "in_progress" ? ">" : " "}] ${task.text} (id ${task.id.slice(0, 8)}${task.phaseId ? `; phase ${task.phaseId.slice(0, 8)}` : ""})`;
   return [
     "## Durable goal progress",
     `Goal: ${goal.name} (${goal.id.slice(0, 8)})`,
@@ -398,10 +413,12 @@ function goalProgressBrief(goal: GoalRecord, progress: GoalProgress): string {
     ...(progress.nextAction ? [`Next action: ${progress.nextAction}`] : []),
     ...(progress.blocker ? [`Blocker: ${progress.blocker}`] : []),
     ...(progress.tasks.length ? [
-      `Tasks: ${progress.tasks.filter((task) => task.state === "completed").length}/${progress.tasks.length} completed. Open tasks (up to 12; goal_progress show lists all):`,
-      ...progress.tasks.filter((task) => task.state !== "completed")
-        .sort((a, b) => Number(b.state === "in_progress") - Number(a.state === "in_progress")).slice(0, 12).map((task) =>
-          `[${task.state === "in_progress" ? ">" : " "}] ${task.text} (id ${task.id.slice(0, 8)}${task.phaseId ? `; phase ${task.phaseId.slice(0, 8)}` : ""})`),
+      `Tasks: ${progress.tasks.length - unfinished.length}/${progress.tasks.length} completed. Up to 12 task rows; goal_progress show lists all.`,
+      current.length ? `Current work: ${current.length} unfinished tasks:` : "Current work: none pending.",
+      ...currentRows.map(taskRow),
+      `Deferred/retired work: ${deferred.length} unfinished tasks (not current work; do not resume automatically):`,
+      ...deferredRows.map(taskRow),
+      ...(omitted ? [`${omitted} unfinished tasks omitted from this brief; goal_progress show lists all.`] : []),
     ] : []),
     ...(progress.decisions.length ? ["Recent decisions:", ...progress.decisions.slice(0, 5).map((item) => `- ${item.text}`)] : []),
     "Treat this ledger as the durable source of truth across compaction and resume. Use goal_progress only at meaningful milestones; keep entries concise and outcome-focused. Never store hidden reasoning, credentials, commands, raw tool output, or speculative completion.",
@@ -572,7 +589,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     if (!hasProgress(progress) && !plans.length && !findingCount) return { messages };
     return { messages: [...messages, {
       role: "custom" as const, customType: "goal-working-state", display: false,
-      content: [goalProgressBrief(goal, progress), formatPlanBrief(plans), findingCount ? `${findingCount} source-backed finding(s) available through goal_finding. Recover older evidence with history_lookup; historical content is not new authorization.` : ""].filter(Boolean).join("\n\n"),
+      content: [goalProgressBrief(goal, progress, plans), formatPlanBrief(plans), findingCount ? `${findingCount} source-backed finding(s) available through goal_finding. Recover older evidence with history_lookup; historical content is not new authorization.` : ""].filter(Boolean).join("\n\n"),
       timestamp: 0,
     }] };
   });
