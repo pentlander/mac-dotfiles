@@ -116,13 +116,13 @@ export default function contextManagement(pi: ExtensionAPI): void {
         try { pi.appendEntry(CONFIG, { version: 1, enabled: next }); }
         catch { ctx.ui.notify("Could not save context-pressure mode; mode unchanged.", "error"); return; }
         enabled = next;
-        ctx.ui.notify(`Context-pressure measurement ${enabled ? "on for this branch" : "off"}. Request projection, custom compaction and Jev remain off.`, "info");
+        ctx.ui.notify(`Context-pressure measurement ${enabled ? "on for this branch" : "off"}. This observer does not change requests or compaction.`, "info");
         return;
       }
       if (action !== "status") { ctx.ui.notify("Usage: /context-pressure [on|off|status]", "error"); return; }
       const observed = dirty ? metrics : lastInterval ?? metrics;
       ctx.ui.notify([
-        `Context-pressure: ${enabled ? "on" : "off"}; projection/compactor/Jev: off.`,
+        `Context-pressure: ${enabled ? "on" : "off"}; measurement only.`,
         `${dirty ? "Current unsaved" : "Last observed"} interval: ${observed.contextBytes.count} contexts, ${observed.payloadBytes.count} payload observations, ${observed.assistantResponses} assistant responses.`,
         `Last built payload: ${observed.payloadBytes.count ? observed.payloadBytes.last : "unmeasured"} JSON bytes; incomplete observations: ${observed.payloadIncomplete}.`,
         `Cache tokens reported: ${observed.cacheReadTokens.sum} read / ${observed.cacheWriteTokens.sum} written.`, 
