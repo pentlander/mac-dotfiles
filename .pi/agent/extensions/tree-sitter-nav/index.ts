@@ -444,7 +444,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
     },
   });
 
-  // ── string_search tool (rg wrapper — unchanged) ─────────────────────────
+  // ── string_search tool ─────────────────────────────────────────────────
 
   const StringSearchParams = Type.Object({
     pattern: Type.String({ description: "Regex pattern to search for (Rust regex syntax)" }),
@@ -465,14 +465,14 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
       Type.Number({ description: "Lines of context to show around each match (default: 0)" }),
     ),
     maxResults: Type.Optional(
-      Type.Number({ description: "Maximum number of matching lines to return (default: 500)" }),
+      Type.Number({ description: "Stop searching each file after this many matching lines (default: 500). Requested trailing context can include additional matches." }),
     ),
   });
 
   pi.registerTool({
     name: "string_search",
     label: "String Search",
-    description: `Search for text patterns in files using ripgrep. Returns matching lines with file paths and line numbers. Searches recursively by default, respects .gitignore, and skips binary files.
+    description: `Search for text patterns in files using ripgrep. Results are grouped under file-path headings instead of repeating the path on each line. Headings inside the working directory use relative paths. Matching lines use "line:text"; context lines use "line-text"; "--" separates nonadjacent context groups. No relevance filtering is applied. Searches recursively by default, respects .gitignore, and skips binary files.
 
 Use this for literal text searches: config values, error messages, TODOs, log strings, identifiers in non-code files, etc.
 For code structure (finding functions, classes, types, etc.), use \`code_nav\` instead.
@@ -487,7 +487,8 @@ Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BY
 
       const args: string[] = [
         "--line-number",
-        "--no-heading",
+        "--heading",
+        "--with-filename",
         "--color", "never",
       ];
 
@@ -534,13 +535,13 @@ Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BY
             return;
           }
 
-          let output = stdout;
+          // Count before shortening headings: a relative filename can itself start with "123:".
+          const matchCount = stdout.split("\n").filter((line) => /^\d+:/.test(line)).length;
           const cwdPrefix = ctx.cwd.endsWith(sep) ? ctx.cwd : ctx.cwd + sep;
-          if (output.includes(cwdPrefix)) {
-            output = output.split(cwdPrefix).join("");
-          }
-
-          const matchCount = output.split("\n").filter((l) => l.trim() && !l.startsWith("--")).length;
+          // Only headings start with an absolute path; match/context rows start with a line number.
+          const output = stdout.split("\n")
+            .map((line) => line.startsWith(cwdPrefix) ? line.slice(cwdPrefix.length) : line)
+            .join("\n");
 
           const truncation = truncateHead(output, {
             maxLines: DEFAULT_MAX_LINES,
