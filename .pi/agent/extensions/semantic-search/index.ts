@@ -19,6 +19,8 @@ import { resolve, relative, join } from "node:path";
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execSync, spawn } from "node:child_process";
+import { appendSearchSource, parseSearchResults, type SearchResult } from "./source-excerpts.js";
+import type { SourceDetails } from "../tree-sitter-nav/source-excerpts.js";
 
 const CODE_SEARCH_BIN = "code-search";
 const CODE_SEARCH_TIMEOUT_MS = 120_000;
@@ -26,17 +28,6 @@ const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const LOG_DIR = join(homedir(), ".cache", "semantic-search");
 const LOG_PATH = join(LOG_DIR, "search.log");
-
-interface SearchResult {
-  file_path: string;
-  name: string;
-  kind: string;
-  language: string;
-  line: number;
-  end_line: number | null;
-  signature: string | null;
-  score: number;
-}
 
 function findWorkspaceRoot(dir: string): string {
   const roots: string[] = [];
@@ -199,6 +190,7 @@ export default function (pi: ExtensionAPI) {
     path: Type.Optional(
       Type.String({ description: "Directory to search (default: current working directory)" }),
     ),
+    includeSource: Type.Optional(Type.Boolean({ description: "Append up to 5 complete current-file spans at ranked search locations: 120 lines/8 KiB each, 16 KiB/400 lines total. Unsafe, changed, unavailable or oversized source is explicitly omitted. Not an atomic index snapshot; default unchanged." })),
     top_k: Type.Optional(Type.Number({ description: "Number of results to return (default: 25)" })),
     threshold: Type.Optional(Type.Number({ description: "Minimum similarity score 0-1 (default: 0.0)" })),
     language: Type.Optional(Type.String({ description: 'Filter by language, e.g. "go", "typescript"' })),
@@ -214,6 +206,7 @@ export default function (pi: ExtensionAPI) {
     searchTimeMs: number;
     isError?: boolean;
     logPath?: string;
+    source?: SourceDetails;
   }
 
   pi.registerTool({
@@ -227,10 +220,14 @@ For exact identifier search, use \`find_identifiers\` instead.
 For regex text search, use \`string_search\` instead.
 For code structure exploration, use \`code_nav\` instead.
 
-A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. The first query for a repository triggers resumable batched indexing; large repositories may require retrying after the tool timeout. Subsequent queries use incremental updates. Diagnostic logs are written to ~/.cache/semantic-search/search.log.`,
+A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. The first query for a repository triggers resumable batched indexing; large repositories may require retrying after the tool timeout. Subsequent queries use incremental updates. Diagnostic logs are written to ~/.cache/semantic-search/search.log.
+
+Set includeSource=true to bundle up to 5 bounded current-file spans in ranked order (120 lines/8 KiB each, 400 lines/16 KiB total). Missing end lines are omitted, not guessed. Best-effort lookup-time change checks are not an atomic index snapshot or proof that cached locations are current. Omissions are explicit; use code_nav/read to investigate stale locations. Combined output is capped at 2000 lines/50 KiB. Defaults are unchanged.`,
     parameters: SearchParams,
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      if (params.includeSource) signal?.throwIfAborted();
+      const lookupStartedAt = Date.now();
       const rawPath = (params.path ?? ".").replace(/^@/, "");
       const targetDir = resolve(ctx.cwd, rawPath);
       const topK = params.top_k ?? 25;
@@ -301,7 +298,7 @@ A single global database stores all repositories, while each search remains scop
       // Parse JSON results
       let results: SearchResult[];
       try {
-        results = JSON.parse(stdout);
+        results = parseSearchResults(stdout);
       } catch (error) {
         const diagnostic = error instanceof Error ? error.message : String(error);
         appendSearchLog(
@@ -344,16 +341,24 @@ A single global database stores all repositories, while each search remains scop
 
       const output = lines.join("\n");
       const truncation = truncateHead(output, {
-        maxLines: DEFAULT_MAX_LINES,
-        maxBytes: DEFAULT_MAX_BYTES,
+        maxLines: DEFAULT_MAX_LINES - (params.includeSource ? 8 : 0),
+        maxBytes: DEFAULT_MAX_BYTES - (params.includeSource ? 1024 : 0),
       });
 
       let resultText = truncation.content;
       if (truncation.truncated) resultText += `\n\n[Output truncated]`;
+      const details = mkDetails({ resultCount: results.length, searchTimeMs });
+      if (params.includeSource) {
+        const expanded = appendSearchSource({ text: resultText, results, workspaceRoot, target: targetDir,
+          cwd: ctx.cwd, startedAt: lookupStartedAt, maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES, signal });
+        resultText = expanded.text;
+        details.source = expanded.source;
+        details.searchTimeMs = Math.round(performance.now() - searchStart);
+      }
 
       return {
         content: [{ type: "text", text: resultText }],
-        details: mkDetails({ resultCount: results.length, searchTimeMs }),
+        details,
       };
     },
 
@@ -442,7 +447,7 @@ A single global database stores all repositories, while each search remains scop
 
   pi.on("before_agent_start", async (event) => {
     return {
-      systemPrompt: event.systemPrompt + `\n\nYou have access to \`semantic_search\` for natural-language code search. Use it when searching by concept ("authentication handling", "rate limiting logic") rather than exact names. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. For exact identifiers use \`find_identifiers\`, for text patterns use \`string_search\`, for code structure use \`code_nav\`.`,
+      systemPrompt: event.systemPrompt + `\n\nYou have access to \`semantic_search\` for natural-language code search. Use it when searching by concept ("authentication handling", "rate limiting logic") rather than exact names. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. Set includeSource=true when you need bounded current-file source alongside the ranked locations; cached locations are not a verified snapshot. For exact identifiers use \`find_identifiers\`, for text patterns use \`string_search\`, for code structure use \`code_nav\`.`,
     };
   });
 }

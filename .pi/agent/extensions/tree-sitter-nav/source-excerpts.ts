@@ -48,7 +48,8 @@ function readSource(file: string, startedAt: number): string[] {
     const before = fstatSync(fd);
     if (!before.isFile()) throw Error("not a regular file");
     if (before.size > SOURCE_LIMITS.fileBytes) throw Error("file exceeds 1 MiB");
-    if (before.mtimeMs > startedAt || before.ctimeMs > startedAt) throw Error("file changed during lookup");
+    // Lookup starts use Date.now(); compare at its millisecond precision, not fractional stat precision.
+    if (Math.floor(before.mtimeMs) > startedAt || Math.floor(before.ctimeMs) > startedAt) throw Error("file changed during lookup");
     // Bounded allocation/read even if another writer grows the file after stat.
     const buffer = Buffer.alloc(before.size + 1);
     let size = 0;
@@ -70,19 +71,29 @@ export function appendSourceExcerpts(options: {
   text: string; lookup: string; action: string; target: string; isDirectory: boolean;
   cwd: string; startedAt: number; maxBytes: number; maxLines: number; signal?: AbortSignal;
 }): { text: string; source: SourceDetails } {
-  const { text, lookup, action, target, isDirectory, cwd, startedAt, signal } = options;
+  options.signal?.throwIfAborted();
+  try {
+    const ranges = navigationRanges(options.lookup, options.action, options.target, options.isDirectory);
+    return appendRangeSourceExcerpts({ ...options, ranges });
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    return { text: options.text + "\n\n[Source omitted: unsupported/truncated navigation or unavailable target. Use read or narrow the lookup.]",
+      source: { included: 0, covered: 0, omitted: null, reasons: ["unavailable navigation"] } };
+  }
+}
+
+/** Shared bounded reader for trusted adapters; ranges and paths are still validated here. */
+export function appendRangeSourceExcerpts(options: {
+  text: string; ranges: SourceRange[]; target: string; isDirectory: boolean;
+  cwd: string; startedAt: number; maxBytes: number; maxLines: number; signal?: AbortSignal;
+  narrowHint?: string;
+}): { text: string; source: SourceDetails } {
+  const { text, ranges, target, isDirectory, cwd, startedAt, signal } = options;
   signal?.throwIfAborted();
   const source: SourceDetails = { included: 0, covered: 0, omitted: 0, reasons: [] };
   const reasons = new Set<string>();
-  let ranges: SourceRange[], root: string, realCwd: string;
-  try {
-    ranges = navigationRanges(lookup, action, target, isDirectory);
-    root = realpathSync(target); realCwd = realpathSync(cwd);
-  }
-  catch {
-    return { text: text + "\n\n[Source omitted: unsupported/truncated navigation or unavailable target. Use read or narrow the lookup.]",
-      source: { ...source, omitted: null, reasons: ["unavailable navigation"] } };
-  }
+  // Resolve the caller's cwd separately from the target: search results may be workspace-relative.
+  const root = realpathSync(target), realCwd = realpathSync(cwd);
   const budget = Math.min(SOURCE_LIMITS.bytes, options.maxBytes - bytes(text));
   const lineBudget = Math.min(SOURCE_LIMITS.lines, options.maxLines - text.split("\n").length);
   const cache = new Map<string, string[] | string>();
@@ -91,6 +102,10 @@ export function appendSourceExcerpts(options: {
   for (const range of ranges) {
     signal?.throwIfAborted();
     try {
+      if (typeof range.file !== "string" || !range.file || /[\x00-\x1f\x7f]/.test(range.file)
+        || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 1 || range.end < range.start) {
+        throw Error("missing or invalid source range");
+      }
       const file = realpathSync(resolve(cwd, range.file));
       if (isDirectory ? file !== root && !file.startsWith(root + sep) : file !== root)
         throw Error("path outside requested target");
@@ -119,13 +134,13 @@ export function appendSourceExcerpts(options: {
       extra += block; covered.push({ ...range, file }); source.included++;
     } catch (error) {
       source.omitted = (source.omitted ?? 0) + 1;
-      const known = ["path outside requested target", "5-excerpt limit", "120-line symbol limit", "5-file read limit",
+      const known = ["missing or invalid source range", "path outside requested target", "5-excerpt limit", "120-line symbol limit", "5-file read limit",
         "not a regular file", "file exceeds 1 MiB", "file changed during lookup", "file changed during read", "binary source",
         "unreadable or non-UTF-8 source", "source range no longer exists", "8 KiB symbol limit", "combined source/output limit"];
       reasons.add(error instanceof Error && known.includes(error.message) ? error.message : "source unavailable");
     }
   }
   source.reasons = [...reasons];
-  const summary = `[Source: ${source.included} excerpts, ${source.covered} ranges covered by earlier excerpts, ${source.omitted} omitted${reasons.size ? "; " + [...reasons].join(", ") : ""}. ${ranges.length ? "For missing source use read with the listed path/lines or narrow namePattern/kind." : "No enclosing/matching symbol to expand."}]`;
+  const summary = `[Source: ${source.included} excerpts, ${source.covered} ranges covered by earlier excerpts, ${source.omitted} omitted${reasons.size ? "; " + [...reasons].join(", ") : ""}. ${ranges.length ? `For missing source use read with the listed path/lines or narrow ${options.narrowHint ?? "namePattern/kind"}.` : "No enclosing/matching symbol to expand."}]`;
   return { text: text + (source.included ? extra : "\n\n") + summary, source };
 }
