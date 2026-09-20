@@ -1,0 +1,103 @@
+const CODE_SEARCH_BIN = "code-search";
+const CODE_SEARCH_TIMEOUT_MS = 120_000;
+const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
+// appendSearchLog is best-effort local logging. spawn is node:child_process.spawn.
+function runCodeSearch(
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  onProgress?: (message: string) => void,
+): Promise<CodeSearchRun> {
+  const startedAt = Date.now();
+  const invocation = `${CODE_SEARCH_BIN} ${args.map((arg) => JSON.stringify(arg)).join(" ")}`;
+  appendSearchLog(`\n[${new Date().toISOString()}] START cwd=${cwd}\n${invocation}\n`);
+
+  return new Promise((resolvePromise) => {
+    const child = spawn(CODE_SEARCH_BIN, args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let cancelled = false;
+    let overflowed = false;
+    let spawnError: Error | undefined;
+    let finished = false;
+
+    const stopChild = () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 2_000).unref();
+      }
+    };
+
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, CODE_SEARCH_TIMEOUT_MS);
+    timeout.unref();
+
+    const abort = () => {
+      cancelled = true;
+      stopChild();
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+
+    const appendCapture = (current: string, chunk: Buffer): string => {
+      if (Buffer.byteLength(current) + chunk.byteLength > MAX_CAPTURE_BYTES) {
+        overflowed = true;
+        stopChild();
+        return current;
+      }
+      return current + chunk.toString("utf-8");
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout = appendCapture(stdout, chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr = appendCapture(stderr, chunk);
+      const latest = chunk
+        .toString("utf-8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .at(-1);
+      if (latest) onProgress?.(latest);
+    });
+    child.on("error", (error) => {
+      spawnError = error;
+    });
+    child.on("close", (code, childSignal) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      const durationMs = Date.now() - startedAt;
+      const diagnostic = timedOut
+        ? `Command timed out after ${Math.round(CODE_SEARCH_TIMEOUT_MS / 1000)}s (signal ${childSignal ?? "unknown"}). Completed indexing batches were saved; retry the search to resume.`
+        : cancelled
+          ? `Command cancelled after ${durationMs}ms${childSignal ? ` (signal ${childSignal})` : ""}. Completed indexing batches were saved.`
+          : overflowed
+            ? `Command output exceeded ${Math.round(MAX_CAPTURE_BYTES / (1024 * 1024))} MiB and was terminated.`
+            : spawnError
+              ? `Failed to start ${CODE_SEARCH_BIN}: ${spawnError.message}`
+              : code !== 0
+                ? `Command exited with status ${code ?? "unknown"}${childSignal ? ` (signal ${childSignal})` : ""}.`
+                : undefined;
+      const ok = code === 0 && !diagnostic;
+      appendSearchLog(
+        `[${new Date().toISOString()}] END duration=${durationMs}ms status=${code ?? "null"} signal=${childSignal ?? "none"}\n` +
+        (stderr.trim() ? `STDERR\n${stderr.trim()}\n` : "") +
+        (!ok && stdout.trim() ? `STDOUT\n${stdout.slice(0, 2000).trim()}\n` : "") +
+        (diagnostic ? `DIAGNOSTIC\n${diagnostic}\n` : ""),
+      );
+      resolvePromise({ stdout, stderr, ok, diagnostic, durationMs });
+    });
+  });
+}
+

@@ -20,6 +20,12 @@ The source reader is shared with `tree-sitter-nav/source-excerpts.ts`:
 
 `details.source` reports included excerpts, ranges covered by earlier excerpts, omissions and reasons. Null omission counts mean the source target was unavailable. No source details are added on the default path or for empty/failed searches.
 
+## Subprocess capture
+
+Stdout and stderr each use an incremental UTF-8 decoder and a separate raw-byte counter. Multibyte characters split between pipe chunks remain intact; stderr progress uses the same decoded text. Decoders flush once at close, with Node's normal replacement behavior for genuinely incomplete or invalid UTF-8. The existing 10-MiB per-stream input cap stops capture on overflow without forwarding rejected bytes as progress. Timeout, cancellation, exit handling and successful-output logging policy are unchanged.
+
+`test-capture.mjs` drives the production capture function with controlled stream events, covering every byte split in a Unicode fixture, independent streams, exact limits, overflow, malformed EOF, progress and failure paths. It does not rely on nondeterministic OS pipe chunking.
+
 ## Validation
 
-Run `node --test .pi/agent/extensions/semantic-search/test-source-excerpts.mjs .pi/agent/extensions/tree-sitter-nav/test-code-nav-source.mjs` from the dotfiles root. Most tests use local controlled CLI output; one invokes real native semantic indexing/search with a disposable `CODE_SEARCH_DB`. The embedding model must already be installed. No provider/model API calls are made by these tests.
+Run `node --test .pi/agent/extensions/semantic-search/test-*.mjs .pi/agent/extensions/tree-sitter-nav/test-code-nav-source.mjs` from the dotfiles root. Most tests use local controlled CLI output; one invokes real native semantic indexing/search with a disposable `CODE_SEARCH_DB`. The embedding model must already be installed. No provider/model API calls are made by these tests.

@@ -38,6 +38,10 @@ Haiku was selected for the first case. The runner stopped after **738 ms**, with
 
 There was consequently no candidate to reproduce or repair, no completed delegated investigation, no measured quality result and no end-to-end speedup comparison. Local harness construction, catalogue inspection and failure diagnosis added overhead; they are not represented by the 738-ms attempt timer. The consumed admission is retained. This failure did not authorize a retry. The later user-approved three-model case has its own retained admission and report in [COMPARISON.md](COMPARISON.md); that allowance is also consumed.
 
+## Historical fixtures and the production fix
+
+The UTF-8 subprocess-capture bug found by the comparisons is now fixed in `extensions/semantic-search/index.ts`, with deterministic production regression tests. `capture-case.txt` preserves the exact pre-fix bundle (SHA-256 `44bc72df41ee5c779274650a1c6c48248bbfb4b2b6f54ae335a6de1d355f23de`) used by the closed simple comparisons. Historical reproduction tests and comparison dry-runs use that fixture rather than changing evidence when production evolves. The synthetic scheduler and its frozen oracle likewise remain deliberately unchanged. No admission is reopened and no new provider request is made by this separation.
+
 ## Local tests
 
 ```sh

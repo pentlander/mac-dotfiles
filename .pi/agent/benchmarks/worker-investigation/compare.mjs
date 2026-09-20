@@ -8,11 +8,8 @@ import { createHash } from 'node:crypto';
 import { profiles, boundedFetch, publicResult } from './run.mjs';
 
 const astraScheduler = process.argv[2] === '--astra-scheduler';
-const root = fileURLToPath(new URL('../../extensions/semantic-search/index.ts', import.meta.url));
-const source = fs.readFileSync(root, 'utf8');
-const start = source.indexOf('function runCodeSearch('), end = source.indexOf('function formatRunFailure(');
-if (start < 0 || end <= start) throw Error('Reviewed source boundaries missing');
-const simpleBundle = 'const CODE_SEARCH_BIN = "code-search";\nconst CODE_SEARCH_TIMEOUT_MS = 120_000;\nconst MAX_CAPTURE_BYTES = 10 * 1024 * 1024;\n// appendSearchLog is best-effort local logging. spawn is node:child_process.spawn.\n' + source.slice(start, end);
+// Preserve the exact pre-fix case used by the closed comparisons, independent of production fixes.
+const simpleBundle = fs.readFileSync(new URL('./capture-case.txt', import.meta.url), 'utf8');
 const bundle = astraScheduler
   ? ['scheduler-contract.md', 'scheduler-case.mjs'].map(name => `## ${name}\n${fs.readFileSync(new URL(name, import.meta.url), 'utf8')}`).join('\n\n')
   : simpleBundle;

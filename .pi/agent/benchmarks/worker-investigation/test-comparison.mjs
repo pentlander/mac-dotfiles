@@ -10,7 +10,8 @@ import { createJiti } from '/opt/homebrew/lib/node_modules/@earendil-works/pi-co
 import { StringDecoder } from 'node:string_decoder';
 import { ceiling, failureTags } from './compare.mjs';
 
-const source = fs.readFileSync(new URL('../../extensions/semantic-search/index.ts', import.meta.url), 'utf8');
+// Historical reproduction deliberately uses the frozen pre-fix fixture, not current production code.
+const source = fs.readFileSync(new URL('./capture-case.txt', import.meta.url), 'utf8');
 
 test('independent repro: per-chunk UTF-8 decoding corrupts valid JSON without a parse failure', () => {
   assert.ok(source.includes('current + chunk.toString("utf-8")'));
@@ -46,7 +47,7 @@ test('replacement characters can falsely exhaust a raw-byte capture limit', () =
 test('Haiku false positive: successful stdout is returned intact even when omitted from diagnostic logs', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-capture-check-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const body = source.slice(source.indexOf('function runCodeSearch('), source.indexOf('function formatRunFailure('));
+  const body = source.slice(source.indexOf('function runCodeSearch('));
   const file = path.join(dir, 'capture.ts');
   fs.writeFileSync(file, 'export default function(spawn, appendSearchLog) {\nconst CODE_SEARCH_BIN="code-search", CODE_SEARCH_TIMEOUT_MS=120000, MAX_CAPTURE_BYTES=10485760;\n' + body + '\nreturn runCodeSearch;\n}');
   const factory = await createJiti(import.meta.url).import(file, { default: true });
@@ -68,6 +69,7 @@ test('Haiku follow-up keeps the identical task and uses a separate one-request a
   const script = new URL('./compare.mjs', import.meta.url).pathname;
   const original = JSON.parse(execFileSync(process.execPath, [script], { encoding: 'utf8' }));
   const followup = JSON.parse(execFileSync(process.execPath, [script, '--haiku-followup'], { encoding: 'utf8' }));
+  assert.equal(original.sourceHash, '44bc72df41ee5c779274650a1c6c48248bbfb4b2b6f54ae335a6de1d355f23de');
   assert.equal(followup.sourceHash, original.sourceHash);
   assert.deepEqual(followup.order, ['haiku']);
   assert.notEqual(followup.case, original.case);

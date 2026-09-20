@@ -19,6 +19,7 @@ import { resolve, relative, join } from "node:path";
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { execSync, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { appendSearchSource, parseSearchResults, type SearchResult } from "./source-excerpts.js";
 import type { SourceDetails } from "../tree-sitter-nav/source-excerpts.js";
 
@@ -79,6 +80,8 @@ function runCodeSearch(
     });
     let stdout = "";
     let stderr = "";
+    const stdoutCapture = { decoder: new StringDecoder("utf8"), bytes: 0 };
+    const stderrCapture = { decoder: new StringDecoder("utf8"), bytes: 0 };
     let timedOut = false;
     let cancelled = false;
     let overflowed = false;
@@ -107,27 +110,29 @@ function runCodeSearch(
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", abort, { once: true });
 
-    const appendCapture = (current: string, chunk: Buffer): string => {
-      if (Buffer.byteLength(current) + chunk.byteLength > MAX_CAPTURE_BYTES) {
+    const appendCapture = (capture: { decoder: StringDecoder; bytes: number }, chunk: Buffer): string => {
+      if (overflowed) return "";
+      // Bound raw input bytes; decoding partial characters can otherwise inflate the count.
+      if (capture.bytes + chunk.byteLength > MAX_CAPTURE_BYTES) {
         overflowed = true;
         stopChild();
-        return current;
+        return "";
       }
-      return current + chunk.toString("utf-8");
+      capture.bytes += chunk.byteLength;
+      return capture.decoder.write(chunk);
+    };
+    const reportProgress = (decoded: string) => {
+      const latest = decoded.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
+      if (latest) onProgress?.(latest);
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout = appendCapture(stdout, chunk);
+      stdout += appendCapture(stdoutCapture, chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr = appendCapture(stderr, chunk);
-      const latest = chunk
-        .toString("utf-8")
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .at(-1);
-      if (latest) onProgress?.(latest);
+      const decoded = appendCapture(stderrCapture, chunk);
+      stderr += decoded;
+      reportProgress(decoded);
     });
     child.on("error", (error) => {
       spawnError = error;
@@ -137,6 +142,10 @@ function runCodeSearch(
       finished = true;
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
+      stdout += stdoutCapture.decoder.end();
+      const stderrTail = stderrCapture.decoder.end();
+      stderr += stderrTail;
+      if (!overflowed) reportProgress(stderrTail);
       const durationMs = Date.now() - startedAt;
       const diagnostic = timedOut
         ? `Command timed out after ${Math.round(CODE_SEARCH_TIMEOUT_MS / 1000)}s (signal ${childSignal ?? "unknown"}). Completed indexing batches were saved; retry the search to resume.`
