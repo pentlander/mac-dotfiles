@@ -45,6 +45,22 @@ test('Codex reserves full catalog output, all price tiers and refuses unknown or
   assert.throws(() => costCeiling({ ...model, cost: { ...model.cost, tiers: [{ input: 1 }] } }), /Unknown/);
 });
 
+test('constraint extraction has a separate explicit case and bounded allowance', () => {
+  const args = ['--case', 'skill-constraints-v1', '--model', 'astra-low'];
+  assert.equal(parseOptions(args).caseId, 'skill-constraints-v1');
+  for (const invalid of [['--case', 'unknown', '--model', 'astra-low'], ['--case', 'skill-constraints-v1'], [...args, '--case', 'skill-constraints-v1']]) assert.throws(() => parseOptions(invalid));
+  const model = { api: 'openai-codex-responses', contextWindow: 272000, maxTokens: 128000,
+    cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5,
+      tiers: [{ input: 20, output: 75, cacheRead: 2, cacheWrite: 25 }] } };
+  assert.throws(() => costCeiling(model), /exceeds/);
+  assert.equal(costCeiling(model, 16.4), 16.4);
+  assert.throws(() => costCeiling(model, 16.39), /exceeds/);
+  for (const cap of [NaN, Infinity, 0, -1]) assert.throws(() => costCeiling(model, cap));
+  const response = { stopReason: 'stop', usage: { ...usage, cost: { total: 1.01 } }, content: [{ type: 'text', text: '{}' }] };
+  assert.equal(publicResult(response).status, 'incomplete');
+  assert.equal(publicResult(response, 16.4).status, 'candidate');
+});
+
 for (const profile of [undefined, 'luna', 'astra-low']) {
   test(`CLI ${profile ?? 'default'} is dry-run and makes no request`, () => {
     const args = [new URL('./run.mjs', import.meta.url).pathname, ...(profile ? ['--model', profile] : [])];
