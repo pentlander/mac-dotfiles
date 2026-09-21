@@ -28,6 +28,7 @@ const lifecycleState = await jiti.import("./lifecycle-state.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
 const planMode = await jiti.import("../plan-mode/index.ts", { default: true });
 const cmuxHelpers = await jiti.import("../../lib/cmux-rpc.ts");
+const handoffs = await jiti.import("./handoff.ts");
 
 function fixture(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-lifecycle-"));
@@ -394,7 +395,7 @@ test("runtime and launch claims reject duplicates, survive reload, and acknowled
     db.prepare("DELETE FROM goal_runtimes WHERE goal_id = ?").run(target.id);
     lifecycleState.assertGoalStopped(target.id);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_resume_claims").get().n, 0);
-    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 6);
+    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 8);
     assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
     db.close();
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
@@ -854,6 +855,75 @@ test("goal_fork preserves child startup bindings written before cmux acknowledge
     const goal = registry.readGoal(result.details.goalId);
     assert.equal(goal.pi.sessionId, "new-session"); assert.equal(goal.pi.sessionFile, "/saved/child.jsonl");
     assert.equal(goal.cmux.surfaceId, "startup-surface"); assert.equal(goal.status, "active");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const ancestry of ["stacked", "independent"]) {
+  test(`goal_fork persists ${ancestry} handoff before launch and requests a one-shot child turn`, async () => {
+    const input = { objective: "Evaluate selectors", context: "Baseline is estimated, not exact", constraints: ["No paid experiments yet"],
+      nextAction: "Prepare a draft for review", references: ["README.md"] };
+    let launchHandoff;
+    const app = fixture({ rpc: async (method, params) => {
+      if (method === "workspace.create") launchHandoff = handoffs.readGoalHandoff(params.workspace_env.PI_GOAL_ID);
+    } });
+    try {
+      const source = await attach(app); app.confirms.push(true);
+      const result = await agentFork(app, { name: "Select skills", ancestry, handoff: input });
+      assert.equal(result.details.handoffSaved, true); assert.equal(result.details.kickoffRequested, true);
+      assert.deepEqual(launchHandoff.data, input); assert.equal(launchHandoff.sourceGoalId, source.id);
+      assert.equal(launchHandoff.sourceSessionId, "session-test"); assert.equal(launchHandoff.sourceEntryId, "assistant-entry");
+      assert.match(app.confirmPrompts[0][1], /automatically start an agent turn/);
+      assert.match(app.confirmPrompts[0][1], /No paid experiments yet/);
+      const launch = app.cmuxCalls.find(c => c.method === "workspace.create");
+      const command = launch.params.layout.children[0].pane.surfaces[0].command;
+      assert.match(command, /-- '\/goal-handoff-start'$/);
+      assert.doesNotMatch(command, /Baseline|No paid|selectors/);
+      assert.deepEqual(Object.keys(launch.params.workspace_env), ["PI_GOAL_ID"]);
+      assert.equal(handoffs.readGoalHandoff(source.id), undefined);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("invalid and declined handoffs do not create workspaces, and confirmation freezes a copy", async () => {
+  const app = fixture();
+  try {
+    await attach(app);
+    await assert.rejects(agentFork(app, { name: "Bad", ancestry: "stacked", handoff: { objective: "x".repeat(1001) } }), /Handoff text/);
+    assert.equal(app.confirmPrompts.length, 0);
+    app.confirms.push(false);
+    const input = { objective: "original", constraints: ["original constraint"] };
+    assert.equal((await agentFork(app, { name: "Cancel", ancestry: "stacked", handoff: input })).details.status, "cancelled");
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    app.ctx.ui.confirm = async () => { input.objective = "mutated"; input.constraints[0] = "mutated"; return true; };
+    const result = await agentFork(app, { name: "Frozen", ancestry: "stacked", handoff: input });
+    assert.deepEqual(handoffs.readGoalHandoff(result.details.goalId).data, { objective: "original", constraints: ["original constraint"] });
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("failed handoff persistence stops before cmux launch and retains recovery state", async () => {
+  const app = fixture();
+  try {
+    await attach(app); const db = openWorkflowDatabase();
+    db.exec("CREATE TRIGGER deny_handoff BEFORE INSERT ON goal_handoffs BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END"); db.close();
+    app.confirms.push(true);
+    await assert.rejects(agentFork(app, { name: "Handoff", ancestry: "stacked", handoff: { objective: "test" } }), error => {
+      const receipt = JSON.parse(error.message); assert.equal(receipt.recoveryRequired, true);
+      assert.equal(receipt.handoffSaved, undefined); assert.equal(registry.readGoal(receipt.goalId).status, "error");
+      assert.match(receipt.message, /Handoff could not be saved/); assert.doesNotMatch(receipt.message, /PRIVATE/); return true;
+    });
+    assert.equal(app.cmuxCalls.some(c => c.method === "workspace.create"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("lost cmux acknowledgement preserves the handoff without claiming kickoff completion", async () => {
+  const app = fixture({ rpc: async method => { if (method === "workspace.create") throw Error("uncertain"); } });
+  try {
+    await attach(app); app.confirms.push(true);
+    await assert.rejects(agentFork(app, { name: "Handoff", ancestry: "stacked", handoff: { objective: "test" } }), error => {
+      const receipt = JSON.parse(error.message); assert.equal(receipt.handoffSaved, true); assert.equal(receipt.kickoffRequested, undefined);
+      assert.equal(handoffs.readGoalHandoff(receipt.goalId).data.objective, "test"); return true;
+    });
+    assert.equal(app.cmuxCalls.filter(c => c.method === "workspace.create").length, 1);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 

@@ -308,7 +308,7 @@ test("lookup is cancellable and reply size is bounded; no query or transcript ca
       const rows = JSON.stringify(db.prepare(`SELECT * FROM ${name}`).all());
       assert.doesNotMatch(rows, /QUERY_SENTINEL_NOT_STORED|PRIVATE-THOUGHT-NEEDLE|Visible tool evidence/);
     }
-    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 6);
+    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 8);
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     db.close();
   } finally { app.restore(); }

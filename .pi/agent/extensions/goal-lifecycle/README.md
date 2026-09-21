@@ -11,6 +11,7 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-done` — confirm completion and clear the goal's native status.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
 - `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
+- `/goal-handoff` — inspect the bounded, immutable handoff saved for this goal, if any.
 - `/goal-plan` — open a read-only Markdown view of the goal's plans and progress in a native cmux pane.
 - `/goal-plan <plan-id>` — open a Markdown view of one plan, its phases, acceptance criteria, and progress.
 - `/goal-plan open [plan-id]` — alias for opening the Markdown view (no longer opens todos).
@@ -23,7 +24,17 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`:
 
 ```json
-{"name":"Investigate retry handling","ancestry":"independent"}
+{
+  "name": "Evaluate skill selection",
+  "ancestry": "stacked",
+  "handoff": {
+    "objective": "Choose a quality-preserving skill-discovery method, or retain the baseline",
+    "context": "The monorepo catalogue is approximately 40k tokens; token accounting is estimated",
+    "constraints": ["No external model experiments or new spending are approved"],
+    "nextAction": "Prepare a draft evaluation plan for user review",
+    "references": [".pi/agent/extensions/goal-lifecycle/README.md"]
+  }
+}
 ```
 
 `name` is required (1–80 UTF-8 bytes, no control characters). `ancestry` can be
@@ -35,8 +46,10 @@ still requires the interactive confirmation. Non-interactive runs fail closed.
 This creates a **fresh** Pi session in a new jj/cmux workspace, not a clone of the
 conversation, plans or progress. The new workspace is focused. The source goal
 becomes logically parked, but its Pi, terminals and supervised jobs stay open.
-The tool does not wait for its own agent turn to become idle and does not inject
-a user prompt or start a model request.
+The tool does not wait for its own agent turn to become idle. Without a handoff,
+the new Pi session opens idle as before. With a handoff, the confirmation explicitly
+states that the child will automatically start its first agent turn. No manual
+“read the handoff” prompt is required.
 
 Tool and slash-command forks share the lifecycle gate with park/resume/delete.
 The source goal and jj commit are rechecked after confirmation, and creation pins
@@ -44,8 +57,9 @@ the confirmed commit (or all its parents for independent ancestry), rather than
 using mutable `@`. A child session binding recorded during launch is preserved.
 
 A successful receipt contains `status: "created"`, goal ID, ancestry, jj workspace
-path and cmux workspace ID. This confirms workspace creation, not successful Pi
-startup. Declined/pre-creation aborted requests return `cancelled` without creating
+path and cmux workspace ID. A handoff adds `handoffSaved: true` and, after launch
+acknowledgement, `kickoffRequested: true`. These confirm storage and the requested
+launch, not successful Pi startup, model completion or task completion. Declined/pre-creation aborted requests return `cancelled` without creating
 a workspace. Failures are tool errors with a JSON recovery receipt. After a
 creation attempt begins, that receipt includes the intended goal ID/path and
 `recoveryRequired: true`; the ID may not yet have a saved registry row if jj failed.
@@ -60,7 +74,52 @@ Tests exercise the tool and command through shared code with mocked cmux/exec,
 including cancellation, concurrent requests, source changes, partial failures and
 early child startup. A disposable real jj repository checks pinned stacked and
 merge-parent independent ancestry. Tests do not launch real Pi/cmux workspaces.
-Reload Pi to expose `goal_fork` to the agent.
+Reload Pi to expose the updated `goal_fork` schema to the agent.
+
+### Handoff storage and automatic kickoff
+
+Handoff data is optional and structured: `objective` (required, 1000 UTF-8 bytes),
+`context` (4000), `nextAction` (1000), up to eight `constraints` (500 each) and up to
+eight `references` (400 each). The encoded JSON must fit **8 KiB**. Invalid,
+oversized or unknown fields are rejected, not truncated. Store only concise
+verified context and source references—not credentials, prompts, raw tool output,
+transcripts or private reasoning. This is an input contract, not a general-purpose
+secret detector.
+
+The normalized handoff is shown in creation confirmation and saved in SQLite
+**before cmux launch**, with source goal/session/entry identity. A failed save stops
+launch and retains a recovery record. One immutable handoff belongs to the child;
+it neither consumes a plan slot nor copies the parent's plans, tasks or transcript.
+Deleting the source goal does not erase it; deleting the child cascades its records.
+No handoff text is placed in process arguments, environment variables, repository
+files or shell commands.
+
+The child's launch arguments contain only the fixed `/goal-handoff-start` command.
+After normal Pi startup/binding, that command claims a per-goal SQLite kickoff
+record **before** dispatching a generic continuation prompt. The ordinary context
+hook supplies the handoff. The model therefore starts working without a human
+kickoff, while still respecting separate plan, experiment, spending and publishing
+approvals. A handoff cannot grant new permissions.
+
+The claim prevents repeated automatic dispatch on duplicate startup commands,
+reload or resume. This is **at-most-once automatic dispatch**, not guaranteed
+exactly-once completion: a crash between claim and dispatch, failed authentication,
+or uncertain dispatch requires inspection and an ordinary user message to continue.
+There is no automatic retry or claim reset. Busy or unbound sessions do not claim
+or start a turn. Once a cmux launch has been sent, a child may already be running
+even if its acknowledgement is lost; do not blindly repeat the fork.
+
+`/goal-handoff` shows the snapshot. Each model context gets at most one bounded,
+non-persisted handoff projection, restored from SQLite after reload/compaction.
+It is explicitly historical: current user instructions and plans/progress take
+precedence. References are unverified hints, not automatic history links or expanded
+recovery scope. No handoff means no added context. Read failures are explicit.
+
+Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Consumers recheck
+both migrations so a cached pre-reload `.mjs` initializer cannot omit them. Tests
+cover bounds, persistence-before-launch, startup bindings, CLI command dispatch,
+kickoff deduplication/failure, context restoration, migration rollback and cascading
+delete. Model dispatch is mocked; no live child turn is launched by the tests.
 
 ## Parking and resuming
 
@@ -183,7 +242,7 @@ All workflow state is stored in one user-level SQLite database:
 ~/.local/state/pi-workflow/workflow.db
 ```
 
-Schema version 6 adds `goal_history_sessions` and bounded `goal_findings`, with cascading goal ownership. Version 5 added saved session-file references, `goal_runtimes`, and `goal_resume_claims`. Version 4 added `goal_plans`, `goal_plan_phases`, `goal_task_phases`, and `goal_plan_revisions` alongside `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events`. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
+Schema versions 7–8 add bounded fork handoffs and one-shot kickoff claims. Version 6 adds `goal_history_sessions` and bounded `goal_findings`, with cascading goal ownership. Version 5 added saved session-file references, `goal_runtimes`, and `goal_resume_claims`. Version 4 added `goal_plans`, `goal_plan_phases`, `goal_task_phases`, and `goal_plan_revisions` alongside `goals`, `goal_progress`, `goal_tasks`, `goal_decisions`, `goal_external_runs`, and `workflow_events`. Goal and progress transitions use `BEGIN IMMEDIATE` transactions; unique constraints protect the single-active-goal invariant, jj workspace, Pi session, cmux workspace, task ordering, and external-run bindings. Activating, attaching, resuming, or forking a goal parks every previously active goal in the same transaction. WAL mode allows sibling Pi and Fish processes to read and write concurrently. The containing directory is mode 0700 and the database and SQLite sidecars are mode 0600.
 
 Records contain bounded user-visible plans/progress, revision source references, and structured identifiers: goal name/status, objective, current/next steps, blocker, checklist outcomes, decisions, repository and jj workspace/change IDs, Pi session ID/file, runtime PID, resume operation ID, cmux workspace/surface IDs, ancestry, timestamps, and external-run references. Legacy per-goal JSON and per-workspace JSONL event files are imported transactionally and removed after successful migration.
 
