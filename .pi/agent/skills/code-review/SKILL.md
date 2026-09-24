@@ -27,6 +27,14 @@ Do not modify implementation code, test code, configuration, generated files, or
 
 Do not implement findings, add tests, apply refactorings, run autofixers, or run `jj new`.
 
+## Automatic read-only review
+
+When invoked by the `auto_review` extension, use **automatic read-only mode**. The calling agent supplies explicit, resolved full jj change IDs and pinned commit snapshots for work in its current scope; this is not permission to choose unrelated changes or silently default to `@`. Review each supplied change independently. The pinned diff and description replace revision-sensitive shell queries; use read/search tools for relevant surrounding code and repository instructions.
+
+In this mode, do not modify anything, including comments or jj descriptions, and do not run tests. Apply sections 1–3 as a review checklist. For sections 4–6, report proposed added-comment cleanup, a suitable title and substantive description body, and recommended checks for the calling agent to apply and verify. Do not claim cleanup or checks were performed. The calling agent, not the reviewer, addresses findings and requests re-review. A clean review is not user approval to implement a plan, expand scope, publish, or perform destructive actions.
+
+Return the extension's structured verdict and report, retaining the report order below inside the report. Use `revise` for actionable feedback, `blocked` for insufficient evidence, and `clean` only when no actionable findings remain. Manual `/skill:code-review <change-id>` behavior is unchanged.
+
 ## 1. Establish scope
 
 1. Read the repository instructions.

@@ -10,14 +10,61 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector.
 - `/goal-done` — confirm completion and clear the goal's native status, then optionally save and close its cmux workspace with a separate confirmation.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
-- `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
+- `/goal-new [name] [--repo <path>] [--description 'text']` — choose a recent jj repository or enter a path (unless `--repo` is supplied), then create an independent goal from its current change parents without requiring an attached source goal. Confirm the new jj workspace and focused 2/3 Pi + 1/3 Fish cmux workspace.
+- `/goal-fork [name] [--independent|--stacked] [--description 'text']` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
+
+Both slash commands prompt for an optional description when `--description` is omitted. Submit a blank answer to create an idle child session, or cancel the prompt to cancel creation. An explicit `--description` skips the prompt. The agent-facing `goal_fork` tool does not prompt for an omitted description; its optional handoff behavior is unchanged.
 - `/goal-handoff` — inspect the bounded, immutable handoff saved for this goal, if any.
 - `/goal-plan` — open a read-only Markdown view of the goal's plans and progress in a native cmux pane.
 - `/goal-plan <plan-id>` — open a Markdown view of one plan, its phases, acceptance criteria, and progress.
 - `/goal-plan open [plan-id]` — alias for opening the Markdown view (no longer opens todos).
 - `/goal-plan todos` — project a compact phase/task view into cmux and open its native todo pane.
 
-`--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
+`--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted for `/goal-fork`, Pi asks which ancestry to use before the final creation confirmation. `/goal-new` always starts independently from the supplied repository workspace's confirmed current change; the caller stays open. Quote paths or descriptions containing spaces.
+
+## Stop telemetry
+
+Goal-linked activity uses the existing local workflow SQLite table (`goal_stop_events`).
+An additive `goal_stop_event_sources` table stores entry IDs for events written by
+this extension. When the existing collector owns this table, it remains the
+sole writer: this extension does not register `goal_stop` in that mode, while
+`goal_stop_log` reads its historical records. Those records still have goal/session identifiers
+but no entry ID. The extension never rewrites them.
+Without an existing collector, `goal_stop` declares one reason for the current
+agent run. At the final `agent_settled`
+boundary, the extension records an `execution_stop` with that reason; without a
+valid declaration, it records `unknown`. An interrupted run cannot claim its
+previously declared completion. `/goal-done` records `accepted` only after the
+user confirms completion. `plan_complete` requires an explicitly completed plan
+and no active or draft plans. A completed task or phase is never sufficient.
+
+Every record has a goal ID, session ID, timestamp, and the current session entry
+ID when available. A reviewing agent in an authorized goal session can use the
+goal-linked `history_lookup` sources to find that session and entry. History may
+be unavailable (deleted, changed, or outside the reviewer's scope); an entry ID
+is a pointer, not copied evidence or an authorization to read a conversation.
+Telemetry stores **no prompts, messages, private reasoning, credentials, or raw
+transcript content**. The local database is private to the user account; there
+is no external reporting service.
+
+`goal_stop_log` accepts `action: "list"` or `"summary"`, an optional exact `goalId`,
+and an optional `before` cursor for the next list page. List results are bounded
+to 50 events per call and include structured IDs, type, reason, and derived
+category. Summary counts group by event type, reason, and turn status.
+The reason-to-category mapping is code, not a second agent-selected field: `finished`,
+`needs_a_person`, `waiting_or_blocked`, `directed_stop`, or `uncertain`.
+`turn_end` events are tracked separately from `execution_stop` events, with a
+`turnStatus` of normal, review_ready, paused, blocked, aborted, or error. The
+non-normal states come from explicit stop declarations or the runtime outcome,
+not from interpreting assistant prose. Shutdown and reload are lifecycle
+observations, not inferred goal completion. An `unknown` stop means the reason was not established, not necessarily a problem
+or an avoidable pause. An abrupt process kill may leave no shutdown event;
+telemetry cannot infer a semantic stop from that absence. Shutdown/reload do
+not insert semantic stop events. Older reason codes from the existing collector
+remain readable and are mapped to reporting categories where known; neither
+tool classifies past conversations retroactively.
+Goal deletion cascades to its telemetry; query results retain no deleted goal's
+history. Reload Pi to make the new tool definitions available.
 
 ## Stop telemetry
 
@@ -64,6 +111,10 @@ Goal deletion cascades to its telemetry; query results retain no deleted goal's
 history. Reload Pi to make the new tool definitions available.
 
 ## Agent-initiated goal fork
+
+The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`. Both the tool and command accept an optional description; a description starts one first turn asking clarifying questions about scope and boundaries, before doing work. A handoff may also be provided with the tool; it remains historical context, not approval. If both are supplied, the description's question-first kickoff takes precedence.
+
+`/goal-new` works without a source goal: omit `--repo` to select from up to 10 distinct recently updated repositories recorded by goals (or enter another path), or supply `--repo` pointing to a jj workspace to skip the picker. If no repositories are recorded, it asks directly for a path. Optionally give a name (otherwise it prompts) and `--description`. Creation pins the confirmed repository commit before adding the new workspace. Without a description, the new session starts idle. Failed or uncertain creation returns the intended workspace and ID for inspection; do not retry blindly. Descriptions are bounded to 4000 UTF-8 bytes and saved locally before cmux launch, never placed in argv or environment variables. Their startup command claims an at-most-once kickoff in SQLite; reload/resume cannot replay it. The first turn asks for clarification rather than assuming scope or plan approval.
 
 The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`:
 
@@ -159,7 +210,7 @@ It is explicitly historical: current user instructions and plans/progress take
 precedence. References are unverified hints, not automatic history links or expanded
 recovery scope. No handoff means no added context. Read failures are explicit.
 
-Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Consumers recheck
+Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Description and kickoff sidecar tables use no global migration number: deployed workflow databases already use versions 9–14 for other features. Consumers recheck
 both migrations so a cached pre-reload `.mjs` initializer cannot omit them. Tests
 cover bounds, persistence-before-launch, startup bindings, CLI command dispatch,
 kickoff deduplication/failure, context restoration, migration rollback and cascading

@@ -64,7 +64,9 @@ function fixture(options = {}) {
   const confirmPrompts = [];
   const effects = [];
   const selections = [];
+  const selectionPrompts = [];
   const inputs = [];
+  const inputPrompts = [];
   let activeTools = ["read", "bash", "write", "edit", "goal_plan", "goal_progress"];
   const pi = {
     events: { emit(name, request) { if (name === "supervised-bash:query-running" && options.jobService !== false) request.reply(options.runningJobs ?? 0); } },
@@ -171,8 +173,8 @@ function fixture(options = {}) {
       notify(message, level) { notifications.push({ message, level }); },
       setStatus() {},
       async confirm(...args) { confirmPrompts.push(args); return confirms.length ? confirms.shift() : false; },
-      async select(...args) { return selections.shift(); },
-      async input(...args) { return inputs.shift(); },
+      async select(...args) { selectionPrompts.push(args); return selections.shift(); },
+      async input(...args) { inputPrompts.push(args); return inputs.shift(); },
     },
   };
   return {
@@ -191,7 +193,9 @@ function fixture(options = {}) {
     notifications,
     confirms,
     selections,
+    selectionPrompts,
     inputs,
+    inputPrompts,
     ctx,
     restore() {
       for (const [key, value] of Object.entries(oldEnvironment)) {
@@ -806,7 +810,7 @@ test("goal-fork performs no mutation when creation is not confirmed", async () =
   const app = fixture();
   try {
     await attach(app);
-    app.confirms.push(false);
+    app.inputs.push(""); app.confirms.push(false);
     await app.commands.get("goal-fork").handler("Other work --independent", app.ctx);
     assert.equal(registry.listGoals().length, 1);
     assert.equal(app.calls.some((call) => call.command === "jj" && call.args.includes("add")), false);
@@ -820,7 +824,7 @@ test("confirmed goal-fork creates an isolated jj workspace and native cmux Pi/Fi
   const app = fixture();
   try {
     const source = await attach(app);
-    app.confirms.push(true);
+    app.inputs.push(""); app.confirms.push(true);
     await app.commands.get("goal-fork").handler("Other work --stacked", app.ctx);
     const goals = registry.listGoals();
     assert.equal(goals.length, 2);
@@ -848,6 +852,225 @@ test("confirmed goal-fork creates an isolated jj workspace and native cmux Pi/Fi
   }
 });
 
+test("goal-new creates an independent jj/cmux workspace from a supplied repo without an attached goal", async () => {
+  const app = fixture({ exec: async (_command, args) => {
+    if (args.includes("add")) {
+      const destination = args.at(-1);
+      fs.mkdirSync(path.join(destination, ".jj"), { recursive: true });
+      fs.writeFileSync(path.join(destination, ".jj", "repo"), path.relative(path.join(destination, ".jj"), path.join(app.repository, ".jj", "repo")));
+    }
+  } });
+  try {
+    app.confirms.push(true);
+    await app.commands.get("goal-new").handler(`Fresh work --repo '${app.repository}' --description 'Explore options and boundaries'`, app.ctx);
+    const [child] = registry.listGoals();
+    assert.equal(child.name, "Fresh work");
+    assert.equal(child.jj.ancestry, "independent");
+    assert.equal(child.repositoryRoot, app.repository);
+    const add = app.calls.find(c => c.args.includes("add"));
+    assert.equal(add.args[add.args.indexOf("--revision") + 1], "sourcecommit-");
+    assert.equal(handoffs.readGoalDescription(child.id), "Explore options and boundaries");
+    const launch = app.cmuxCalls.find(c => c.method === "workspace.create");
+    assert.match(launch.params.layout.children[0].pane.surfaces[0].command, /-- '\/goal-description-start'$/);
+    assert.doesNotMatch(launch.params.layout.children[0].pane.surfaces[0].command, /Explore options/);
+    assert.match(app.confirmPrompts[0][1], /clarifying questions about scope/);
+    assert.equal(app.notifications.at(-1).level, "info");
+    assert.equal(app.inputPrompts.length, 0, "an explicit description bypasses the prompt");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("equals-form quoted description stays out of jj and Pi process arguments", async () => {
+  const app = fixture();
+  try {
+    app.confirms.push(true);
+    await app.commands.get("goal-new").handler(`Task --repo="${app.repository}" --description="Ask about scope"`, app.ctx);
+    const [goal] = registry.listGoals();
+    assert.equal(goal.name, "Task");
+    assert.equal(handoffs.readGoalDescription(goal.id), "Ask about scope");
+    const add = app.calls.find(call => call.args.includes("add"));
+    assert.equal(add.args[add.args.indexOf("--message") + 1], "Task");
+    assert.doesNotMatch(add.args.join(" "), /Ask about scope/);
+    const command = app.cmuxCalls.find(call => call.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command;
+    assert.match(command, /exec pi --name 'Task' -- '\/goal-description-start'$/);
+    assert.doesNotMatch(command, /Ask about scope/);
+    assert.equal(app.inputPrompts.length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-new prompts for a description and launches a question-first turn", async () => {
+  const app = fixture();
+  try {
+    app.inputs.push("  Clarify migration scope and exclusions  "); app.confirms.push(true);
+    await app.commands.get("goal-new").handler(`Name --repo '${app.repository}'`, app.ctx);
+    const [goal] = registry.listGoals();
+    assert.equal(app.inputPrompts[0][0], "Goal description (optional)");
+    assert.equal(handoffs.readGoalDescription(goal.id), "Clarify migration scope and exclusions");
+    assert.match(app.confirmPrompts[0][1], /Clarify migration scope and exclusions/);
+    assert.match(app.cmuxCalls.find(c => c.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command,
+      /-- '\/goal-description-start'$/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-fork prompts for a description when omitted; blank leaves the child idle", async () => {
+  const app = fixture();
+  try {
+    await attach(app); app.inputs.push("  Ask about scope first  "); app.confirms.push(true);
+    await app.commands.get("goal-fork").handler("Described --stacked", app.ctx);
+    const described = registry.listGoals().find(goal => goal.name === "Described");
+    assert.equal(handoffs.readGoalDescription(described.id), "Ask about scope first");
+    assert.equal(app.inputPrompts.length, 1);
+    assert.match(app.cmuxCalls.find(c => c.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command,
+      /-- '\/goal-description-start'$/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  const blank = fixture();
+  try {
+    await attach(blank); blank.inputs.push("   "); blank.confirms.push(true);
+    await blank.commands.get("goal-fork").handler("Idle --independent", blank.ctx);
+    const child = registry.listGoals().find(goal => goal.name === "Idle");
+    assert.equal(handoffs.readGoalDescription(child.id), undefined);
+    assert.doesNotMatch(blank.cmuxCalls.find(c => c.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command,
+      /goal-description-start/);
+  } finally { blank.restore(); fs.rmSync(blank.root, { recursive: true, force: true }); }
+});
+
+test("cancelling or entering an invalid interactive description creates no goal", async () => {
+  for (const value of [undefined, "é".repeat(2001)]) {
+    const app = fixture();
+    try {
+      app.inputs.push(value);
+      await app.commands.get("goal-new").handler(`Name --repo '${app.repository}'`, app.ctx);
+      assert.equal(registry.listGoals().length, 0);
+      assert.equal(app.calls.some(c => c.args.includes("add")), false);
+      assert.equal(app.confirmPrompts.length, 0);
+      assert.match(app.notifications.at(-1).message, value === undefined ? /cancelled/ : /Description/);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-new offers up to ten distinct recently updated repository roots", async () => {
+  const app = fixture();
+  try {
+    const source = await attach(app);
+    registry.writeGoal({ ...source, updatedAt: "2024-01-01T00:00:00.000Z" });
+    for (let i = 0; i < 12; i++) {
+      registry.writeGoal({ ...source, id: `recent-${i}`, repositoryRoot: path.join(app.root, `repo-${i}`),
+        updatedAt: new Date(Date.UTC(2025, 0, i + 1)).toISOString(), jj: { ...source.jj, workspaceRoot: path.join(app.root, `workspace-${i}`) },
+        pi: {}, cmux: { workspaceId: `recent-workspace-${i}` } });
+    }
+    registry.writeGoal({ ...source, id: "duplicate", repositoryRoot: path.join(app.root, "repo-11"),
+      updatedAt: new Date(Date.UTC(2025, 1, 1)).toISOString(), jj: { ...source.jj, workspaceRoot: path.join(app.root, "duplicate-workspace") },
+      pi: {}, cmux: { workspaceId: "duplicate-workspace" } });
+    const selected = path.join(app.root, "repo-10");
+    app.selections.push(selected); app.confirms.push(false);
+    await app.commands.get("goal-new").handler("New goal --description 'Ask scope'", app.ctx);
+    const [title, labels] = app.selectionPrompts[0];
+    assert.equal(title, "Choose a jj repository");
+    assert.deepEqual(labels, [path.join(app.root, "repo-11"),
+      selected,
+      ...Array.from({ length: 8 }, (_, i) => path.join(app.root, `repo-${9 - i}`)),
+      "Enter another path…"]);
+    assert.equal(app.confirmPrompts[0][1].includes(`Repository: ${selected}`), true);
+    assert.equal(app.inputPrompts.length, 0);
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-new accepts a typed repository with no history or through the recent-repository picker", async () => {
+  for (const withHistory of [false, true]) {
+    const app = fixture();
+    try {
+      if (withHistory) {
+        await attach(app);
+        app.selections.push("Enter another path…");
+      }
+      app.inputs.push(`  ${app.repository}  `);
+      app.confirms.push(false);
+      await app.commands.get("goal-new").handler("New goal --description 'Ask scope'", app.ctx);
+      assert.equal(app.selectionPrompts.length, withHistory ? 1 : 0);
+      assert.equal(app.inputPrompts[0][0], "jj repository path");
+      assert.match(app.confirmPrompts[0][1], /Repository: .*repo/);
+      assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-new cancels a missing-repository selection or path without creating a workspace", async () => {
+  for (const withHistory of [false, true]) {
+    const app = fixture();
+    try {
+      if (withHistory) await attach(app);
+      await app.commands.get("goal-new").handler("New goal --description 'Ask scope'", app.ctx);
+      assert.match(app.notifications.at(-1).message, /cancelled/);
+      assert.equal(app.confirmPrompts.length, 0);
+      assert.equal(app.calls.some(c => c.args.includes("add")), false);
+      assert.equal(registry.listGoals().length, withHistory ? 1 : 0);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-new skips repository selection with --repo and still requires confirmation", async () => {
+  const app = fixture();
+  try {
+    await app.commands.get("goal-new").handler(`Name --repo '${app.repository}' --description ''`, app.ctx);
+    assert.equal(app.notifications.at(-1).level, "error");
+    app.confirms.push(false);
+    await app.commands.get("goal-new").handler(`Name --repo '${app.repository}' --description 'Ask scope'`, app.ctx);
+    assert.equal(app.selectionPrompts.length, 0);
+    assert.equal(app.inputPrompts.length, 0);
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    assert.equal(registry.listGoals().length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-new pins the confirmed repo commit and fails closed if it changes during confirmation", async () => {
+  let changed = false;
+  const app = fixture({ exec: async (_command, args) => changed && args.includes("log")
+    ? { code: 0, stdout: "sourcechange\nchangedcommit\n", stderr: "" } : undefined });
+  try {
+    app.inputs.push("");
+    app.ctx.ui.confirm = async () => { changed = true; return true; };
+    await app.commands.get("goal-new").handler(`Name --repo '${app.repository}'`, app.ctx);
+    assert.match(app.notifications.at(-1).message, /Source jj commit changed/);
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    assert.equal(registry.listGoals().length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-new reports recoverable partial creation if description storage fails", async () => {
+  const app = fixture();
+  try {
+    handoffs.readGoalDescription("absent");
+    const db = openWorkflowDatabase();
+    db.exec("CREATE TRIGGER deny_description BEFORE INSERT ON goal_start_descriptions BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END");
+    db.close(); app.confirms.push(true);
+    await app.commands.get("goal-new").handler(`Name --repo '${app.repository}' --description 'Ask scope'`, app.ctx);
+    const message = app.notifications.at(-1).message;
+    assert.match(message, /Description could not be saved/);
+    assert.match(message, /Creation may be partial/);
+    assert.match(message, /Workspace: .*workspaces/);
+    assert.doesNotMatch(message, /PRIVATE/);
+    assert.equal(registry.listGoals()[0].status, "error");
+    assert.equal(app.cmuxCalls.some(c => c.method === "workspace.create"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-fork description asks about scope even when a handoff accompanies it", async () => {
+  const app = fixture();
+  try {
+    await attach(app); app.confirms.push(true);
+    const result = await agentFork(app, { name: "Another", ancestry: "stacked", description: "Improve startup UX",
+      handoff: { objective: "Keep existing tests" } });
+    assert.equal(result.details.descriptionSaved, true);
+    assert.equal(result.details.handoffSaved, true);
+    assert.equal(result.details.kickoffRequested, true);
+    assert.equal(handoffs.readGoalDescription(result.details.goalId), "Improve startup UX");
+    assert.match(app.cmuxCalls.find(c => c.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command,
+      /-- '\/goal-description-start'$/);
+    assert.equal(helpers.parseForkArgs("Some name --description 'Clarify the scope' --independent").description, "Clarify the scope");
+    await assert.rejects(agentFork(app, { name: "Bad", ancestry: "stacked", description: "\u0000" }), /Description/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 async function agentFork(app, params = { name: "Other work", ancestry: "independent" }, signal) {
   return app.tools.get("goal_fork").execute("fork-call", params, signal, undefined, app.ctx);
 }
@@ -861,6 +1084,7 @@ for (const ancestry of ["independent", "stacked"]) {
       app.ctx.isIdle = () => false;
       app.ctx.waitForIdle = () => { throw Error("Tool must not wait for its own turn"); };
       const result = await agentFork(app, { name: "Quote ' --stacked $(touch nope)", ancestry });
+      assert.equal(app.inputPrompts.length, 0, "agent tool calls do not prompt for an omitted description");
       const receipt = result.details; assert.deepEqual(JSON.parse(result.content[0].text), receipt);
       assert.equal(receipt.status, "created"); assert.equal(receipt.ancestry, ancestry);
       const child = registry.readGoal(receipt.goalId); assert.equal(child.jj.workspaceRoot, receipt.workspaceRoot);
@@ -2352,6 +2576,14 @@ test("argument parsing keeps names semantic and rejects conflicting ancestry", (
   assert.deepEqual(helpers.parseGoalArgs('"Deploy API" --repo ~/mono'), { name: "Deploy API", repository: "~/mono" });
   assert.deepEqual(helpers.parseForkArgs("Fix canary --independent"), { name: "Fix canary", ancestry: "independent" });
   assert.deepEqual(helpers.parseForkArgs("Fix user's canary --stacked"), { name: "Fix user's canary", ancestry: "stacked" });
+  assert.deepEqual(helpers.parseForkArgs('Task --independent --description="Ask about scope"'),
+    { name: "Task", ancestry: "independent", description: "Ask about scope" });
+  assert.deepEqual(helpers.parseForkArgs("Task --stacked --description='Ask about scope'"),
+    { name: "Task", ancestry: "stacked", description: "Ask about scope" });
+  assert.deepEqual(helpers.parseNewArgs('Task --repo="/repo with spaces" --description="Ask about scope"'),
+    { name: "Task", repository: "/repo with spaces", description: "Ask about scope" });
+  assert.deepEqual(helpers.parseNewArgs("Task --repo='/repo with spaces'"),
+    { name: "Task", repository: "/repo with spaces" });
   assert.throws(() => helpers.parseForkArgs("bad --independent --stacked"));
   assert.equal(registry.slugifyGoalName(" Fix: Canary! "), "fix-canary");
   const destination = registry.deriveWorkspaceDestination("/Users/example/projects/mono", "fix-canary", "12345678-rest");

@@ -22,7 +22,7 @@ const PLAN_MODE_TOOLS = [
 	// Read-only extension tools
 	"code_nav", "find_identifiers", "string_search", "semantic_search", "history_lookup", "jb_symbol", "jb_problems",
 	// Durable plan bookkeeping is allowed, like editing a design document.
-	"goal_plan",
+	"goal_plan", "auto_review",
 ];
 
 export default function planModeExtension(pi: ExtensionAPI): void {
