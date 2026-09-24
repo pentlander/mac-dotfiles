@@ -282,6 +282,149 @@ test("park fails safely on busy sessions, unsaved sessions, wrong identity, and 
   }
 });
 
+test("goal-done separately confirms closure, saving completion and session before closing only its own workspace", async () => {
+  const options = { runningJobs: 2 };
+  const app = fixture(options);
+  try {
+    const goal = await attach(app);
+    progressHelpers.addGoalTask(goal.id, "Retained work", "agent");
+    options.rpc = async (method, params) => {
+      if (method !== "workspace.close") return;
+      assert.equal(params.workspace_id, goal.cmux.workspaceId);
+      const saved = registry.readGoal(goal.id);
+      assert.equal(saved.status, "done");
+      assert.equal(saved.pi.sessionFile, app.sessionFile);
+      assert.match(fs.readFileSync(app.sessionFile, "utf8"), /goal-done-checkpoint/);
+      assert.deepEqual(app.effects, ["idle", "goal-done-checkpoint"]);
+      assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 1);
+      assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].reason, "accepted");
+      assert.ok(app.cmuxCalls.some(call => call.command?.startsWith("clear_status ")));
+      assert.deepEqual(await app.events.get("tool_call")({}, app.ctx), { block: true, reason: "Goal runtime is unavailable or closing" });
+    };
+    app.confirms.push(true, true);
+    await app.commands.get("goal-done").handler("", app.ctx);
+    assert.deepEqual(app.confirmPrompts.map(([title]) => title), ["Complete goal?", "Close completed goal workspace?"]);
+    assert.match(app.confirmPrompts[1][1], /2 supervised job/);
+    assert.match(app.confirmPrompts[1][1], /Other terminal panes/);
+    assert.match(app.confirmPrompts[1][1], /stops Pi and all processes/);
+    assert.match(app.confirmPrompts[1][1], /goal stays completed/);
+    assert.equal(app.cmuxCalls.filter(call => call.method === "workspace.close").length, 1);
+    assert.equal(app.notifications.some(notice => notice.level === "error"), false, JSON.stringify(app.notifications));
+    assert.ok(fs.existsSync(app.repository));
+    assert.equal(app.calls.some(call => call.args.includes("forget")), false);
+    assert.throws(() => lifecycleState.assertGoalStopped(goal.id), /live Pi/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-done cancellation keeps the workspace open; declining or dismissing only closure retains completion", async () => {
+  for (const cancellation of ["completion", "close", "dismiss", "no-ui"]) {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      const beforeSession = fs.readFileSync(app.sessionFile, "utf8");
+      const completed = cancellation === "close" || cancellation === "dismiss";
+      app.confirms.push(completed, cancellation === "dismiss" ? undefined : false);
+      if (cancellation === "no-ui") app.ctx.hasUI = false;
+      await app.commands.get("goal-done").handler("", app.ctx);
+      assert.equal(registry.readGoal(goal.id).status, completed ? "done" : "active", cancellation);
+      assert.equal(app.cmuxCalls.some(call => call.method === "workspace.close"), false);
+      assert.equal(fs.readFileSync(app.sessionFile, "utf8"), beforeSession);
+      assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id }).length, completed ? 1 : 0);
+      assert.equal(app.confirmPrompts.length, cancellation === "no-ui" ? 0 : completed ? 2 : 1);
+      assert.equal(await app.events.get("tool_call")({}, app.ctx), undefined);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-done close failures preserve completion and release the lifecycle guard", async () => {
+  for (const failure of ["busy", "pending", "unsaved", "invalid-file", "identity", "surface", "close"]) {
+    const options = { busy: failure === "busy", pending: failure === "pending" };
+    const app = fixture(options);
+    try {
+      const goal = await attach(app);
+      if (failure === "unsaved") app.ctx.sessionManager.getSessionFile = () => undefined;
+      if (failure === "invalid-file") fs.writeFileSync(app.sessionFile, JSON.stringify({ type: "session", id: "wrong-session" }) + "\n");
+      if (failure === "identity") app.ctx.sessionManager.getSessionId = () => "different-session";
+      options.rpc = async method => {
+        if (method === "workspace.close" && failure === "close") throw new Error("close acknowledgement lost");
+        if (method === "surface.list" && failure === "surface") throw new Error("socket unavailable");
+      };
+      app.confirms.push(true, true);
+      await app.commands.get("goal-done").handler("", app.ctx);
+      assert.equal(registry.readGoal(goal.id).status, "done", failure);
+      assert.ok(app.notifications.some(notice => notice.level === "error" && /completion was saved/.test(notice.message)), failure);
+      assert.equal(app.cmuxCalls.filter(call => call.method === "workspace.close").length, failure === "close" ? 1 : 0, failure);
+      assert.equal(await app.events.get("tool_call")({}, app.ctx), undefined, "failed close releases tool guard");
+      // A cancelled retry must be allowed, without automatically retrying the close.
+      app.confirms.length = 0;
+      const prompts = app.confirmPrompts.length;
+      await app.commands.get("goal-done").handler("", app.ctx);
+      assert.equal(app.confirmPrompts.length, prompts + 1);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-done still offers optional closure if clearing native status fails", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const goal = await attach(app);
+    options.failStatus = true;
+    app.confirms.push(true, true);
+    await app.commands.get("goal-done").handler("", app.ctx);
+    assert.equal(registry.readGoal(goal.id).status, "done");
+    assert.ok(app.notifications.some(notice => notice.level === "warning" && /native status/.test(notice.message)));
+    assert.equal(app.cmuxCalls.filter(call => call.method === "workspace.close").length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-done refuses closure when the goal or session changes during close confirmation", async () => {
+  for (const change of ["binding", "session", "reopened"]) {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      app.ctx.ui.confirm = async title => {
+        if (title === "Close completed goal workspace?") {
+          if (change === "binding") registry.updateGoal(goal.id, current => ({ ...current, cmux: { workspaceId: "another-workspace" } }));
+          if (change === "session") app.ctx.sessionManager.getSessionId = () => "another-session";
+          if (change === "reopened") registry.updateGoal(goal.id, current => ({ ...current, status: "active" }));
+        }
+        return true;
+      };
+      await app.commands.get("goal-done").handler("", app.ctx);
+      assert.equal(app.cmuxCalls.some(call => call.method === "workspace.close"), false, change);
+      assert.ok(app.notifications.some(notice => notice.level === "error"));
+      assert.deepEqual(app.effects, ["idle"]);
+      assert.equal(registry.readGoal(goal.id).status, change === "reopened" ? "active" : "done");
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-done holds the lifecycle gate through both confirmations", async () => {
+  for (const title of ["Complete goal?", "Close completed goal workspace?"]) {
+    const app = fixture();
+    try {
+      await attach(app);
+      let entered, confirm;
+      const waiting = new Promise(resolve => { entered = resolve; });
+      app.ctx.ui.confirm = async current => {
+        if (current !== title) return true;
+        entered();
+        return new Promise(resolve => { confirm = resolve; });
+      };
+      const first = app.commands.get("goal-done").handler("", app.ctx);
+      await waiting;
+      await app.commands.get("goal-done").handler("", app.ctx);
+      await app.commands.get("goal-park").handler("", app.ctx);
+      await assert.rejects(agentFork(app), /already running/);
+      confirm(false);
+      await first;
+      assert.equal(app.notifications.filter(notice => /already running/.test(notice.message)).length, 2);
+      assert.equal(app.cmuxCalls.some(call => call.method === "workspace.close"), false);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
 test("closed-goal resume preserves caller, saved session, jj files, progress, and creates atomic panes", async () => {
   const app = fixture();
   try {
@@ -782,6 +925,8 @@ test("goal_fork serializes simultaneous tool/command/park requests through the l
     await assert.rejects(agentFork(app), /already running/);
     await app.commands.get("goal-fork").handler("Another --stacked", app.ctx);
     await app.commands.get("goal-park").handler("", app.ctx);
+    await app.commands.get("goal-done").handler("", app.ctx);
+    assert.equal(registry.listGoals()[0].status, "active");
     assert.equal(app.calls.some(c => c.args.includes("add")), false);
     confirm(false); assert.equal((await first).details.status, "cancelled");
     app.ctx.ui.confirm = async () => true;

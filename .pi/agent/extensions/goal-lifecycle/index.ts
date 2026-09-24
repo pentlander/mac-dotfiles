@@ -16,7 +16,7 @@ import { HandoffParams, registerGoalHandoff, saveGoalHandoff, validateHandoff, t
 import { rememberGoalSession } from "./history-store.js";
 import { recordGoalStop, registerGoalStopTelemetry } from "./stop-telemetry.js";
 import { claimGoalRuntime } from "./lifecycle-state.js";
-import { listOpenGoalWorkspaces, parkGoalWorkspace, resumeGoalWorkspace } from "./workspace-lifecycle.js";
+import { closeGoalWorkspace, listOpenGoalWorkspaces, resumeGoalWorkspace } from "./workspace-lifecycle.js";
 import {
   deleteDoneGoal,
   deriveWorkspaceDestination,
@@ -403,28 +403,37 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
       if (lifecycleBusy) { ctx.ui.notify("A goal lifecycle command is already running", "warning"); return; }
       lifecycleBusy = true;
-      try { await parkGoalWorkspace(pi, cmux, ctx, goal, () => { closing = true; }); }
+      try { await closeGoalWorkspace(pi, cmux, ctx, goal, "parked", () => { closing = true; }); }
       catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
       finally { lifecycleBusy = false; closing = false; }
     },
   });
 
   pi.registerCommand("goal-done", {
-    description: "Mark the current goal complete without deleting its workspaces",
+    description: "Mark the current goal complete, then optionally close its cmux workspace without deleting files",
     handler: async (_args, ctx) => {
       const goal = currentGoal(ctx);
       if (!goal) {
         ctx.ui.notify("No goal is attached to this workspace", "error");
         return;
       }
-      const confirmed = await ctx.ui.confirm("Complete goal?", `Mark “${goal.name}” done? This does not delete its jj or cmux workspace.`);
-      if (!confirmed) return;
-      const done = updateGoal(goal.id, (current) => withUpdate(current, { status: "done" }));
-      if (!done) return;
-      try { recordGoalStop(done, ctx, "accepted", randomUUID()); }
-      catch { ctx.ui.notify("Goal was completed, but its stop telemetry could not be saved.", "warning"); }
-      await showGoalStatus(cmux, done);
-      ctx.ui.notify(`Completed goal: ${done.name}`, "info");
+      if (!ctx.hasUI) { ctx.ui.notify("Goal completion requires interactive confirmation", "error"); return; }
+      if (lifecycleBusy) { ctx.ui.notify("A goal lifecycle command is already running", "warning"); return; }
+      lifecycleBusy = true;
+      try {
+        const confirmed = await ctx.ui.confirm("Complete goal?", `Mark “${goal.name}” done? Files and its jj workspace are preserved. You can choose whether to close its cmux workspace afterward.`);
+        if (!confirmed) return;
+        const done = updateGoal(goal.id, (current) => withUpdate(current, { status: "done" }));
+        if (!done) return;
+        try { recordGoalStop(done, ctx, "accepted", randomUUID()); }
+        catch { ctx.ui.notify("Goal was completed, but its stop telemetry could not be saved.", "warning"); }
+        try { await showGoalStatus(cmux, done); }
+        catch { ctx.ui.notify("Goal was completed, but its native status could not be cleared.", "warning"); }
+        ctx.ui.notify(`Completed goal: ${done.name}`, "info");
+        try { await closeGoalWorkspace(pi, cmux, ctx, done, "done", () => { closing = true; }); }
+        catch (error) { ctx.ui.notify(`Goal completion was saved, but workspace close was not confirmed. ${error instanceof Error ? error.message : String(error)}`, "error"); }
+      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+      finally { lifecycleBusy = false; closing = false; }
     },
   });
 

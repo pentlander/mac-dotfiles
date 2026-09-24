@@ -69,14 +69,23 @@ function unchanged(goal: GoalRecord): GoalRecord {
   return latest;
 }
 
-export async function parkGoalWorkspace(pi: ExtensionAPI, cmux: CmuxTransport, ctx: ExtensionCommandContext, goal: GoalRecord, beforeClose: () => void = () => {}): Promise<void> {
+export async function closeGoalWorkspace(pi: ExtensionAPI, cmux: CmuxTransport, ctx: ExtensionCommandContext,
+  goal: GoalRecord, status: "parked" | "done", beforeClose: () => void = () => {}): Promise<void> {
+  if (!ctx.hasUI) throw new Error("Closing a goal workspace requires interactive confirmation");
   const workspaceId = process.env.CMUX_WORKSPACE_ID;
+  if (!workspaceId) throw new Error("Closing requires this session's own cmux workspace");
   const sessionId = ctx.sessionManager.getSessionId();
-  if (!workspaceId || !sameId(workspaceId, goal.cmux.workspaceId) || sessionId !== goal.pi.sessionId) {
-    throw new Error("Parking can only close this session's own goal workspace");
-  }
+  const validate = () => {
+    if (!sameId(workspaceId, goal.cmux.workspaceId) || process.env.CMUX_WORKSPACE_ID !== workspaceId
+      || sessionId !== goal.pi.sessionId || ctx.sessionManager.getSessionId() !== sessionId) {
+      throw new Error("Only this session's own goal workspace can be closed");
+    }
+    const latest = unchanged(goal);
+    if (status === "done" && latest.status !== "done") throw new Error("Goal is no longer completed; refusing to close it");
+  };
+  validate();
   await ctx.waitForIdle();
-  unchanged(goal);
+  validate();
   const surfaces = rows((await cmux.rpc("surface.list", { workspace_id: workspaceId })).surfaces, "surfaces");
   const ownSurface = process.env.CMUX_SURFACE_ID;
   const siblings = surfaces.some((surface) => surface.type !== "markdown" && surface.type !== "browser"
@@ -85,21 +94,22 @@ export async function parkGoalWorkspace(pi: ExtensionAPI, cmux: CmuxTransport, c
   pi.events.emit("supervised-bash:query-running", { reply: (count: number) => { running = count; } });
   const reason = running ? `${running} supervised job(s) will stop. ` : "";
   // Even an empty supervisor registry cannot rule out Pi ! commands or shell jobs.
-  const accepted = await ctx.ui.confirm("Save and close goal workspace?", `${reason}${siblings ? "Other terminal panes may have running jobs. " : ""}Closing stops Pi and all processes in this workspace; it does not suspend them. Files, jj workspace, plans, and saved Pi history are preserved.`);
+  const accepted = await ctx.ui.confirm(status === "done" ? "Close completed goal workspace?" : "Save and close goal workspace?",
+    `${status === "done" ? "The goal stays completed whether you close this workspace or keep it open. " : ""}${reason}${siblings ? "Other terminal panes may have running jobs. " : ""}Closing stops Pi and all processes in this workspace; it does not suspend them. Files, jj workspace, plans, and saved Pi history are preserved.`);
   if (!accepted) return;
-  if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("Pi became busy; wait for it to settle and retry parking");
-  unchanged(goal);
+  if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("Pi became busy; wait for it to settle and retry closing");
+  validate();
   const file = ctx.sessionManager.getSessionFile();
   if (!file) throw new Error("This Pi session is not persisted; refusing to close it");
   beforeClose();
-  pi.appendEntry("goal-park-checkpoint", { goalId: goal.id });
+  pi.appendEntry(status === "done" ? "goal-done-checkpoint" : "goal-park-checkpoint", { goalId: goal.id });
   savedGoalSession(goal, file, true);
   claimGoalRuntime(goal.id, sessionId, workspaceId, process.env.PI_GOAL_RESUME_TOKEN);
-  updateGoal(goal.id, (current) => ({ ...current, status: "parked", updatedAt: new Date().toISOString(),
+  updateGoal(goal.id, (current) => ({ ...current, status, updatedAt: new Date().toISOString(),
     pi: { ...current.pi, sessionFile: file, cwd: ctx.cwd } }));
   ctx.ui.notify(`Saved “${goal.name}”; closing its cmux workspace`, "info");
   try { await cmux.rpc("workspace.close", { workspace_id: workspaceId }); }
-  catch (error) { throw new Error(`Goal saved as parked, but close was not confirmed. The workspace may remain open; retry /goal-park. ${error instanceof Error ? error.message : String(error)}`); }
+  catch (error) { throw new Error(`Goal saved as ${status}, but close was not confirmed. The workspace may remain open; retry /${status === "done" ? "goal-done" : "goal-park"}. ${error instanceof Error ? error.message : String(error)}`); }
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, `'"'"'`)}'`; }

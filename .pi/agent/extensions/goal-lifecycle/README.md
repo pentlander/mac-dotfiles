@@ -8,7 +8,7 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goals` — list all registered goals. `*` marks the current cmux workspace.
 - `/goal-park` — wait for Pi to settle, confirm process termination, save the session and goal, then close this cmux workspace. Files, jj workspace, plans, and Pi history remain.
 - `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector.
-- `/goal-done` — confirm completion and clear the goal's native status.
+- `/goal-done` — confirm completion and clear the goal's native status, then optionally save and close its cmux workspace with a separate confirmation.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
 - `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
 - `/goal-handoff` — inspect the bounded, immutable handoff saved for this goal, if any.
@@ -165,6 +165,20 @@ cover bounds, persistence-before-launch, startup bindings, CLI command dispatch,
 kickoff deduplication/failure, context restoration, migration rollback and cascading
 delete. Model dispatch is mocked; no live child turn is launched by the tests.
 
+## Completing and optionally closing
+
+`/goal-done` first confirms and saves completion, then separately asks whether to
+close the current cmux workspace. Declining or dismissing the close prompt keeps
+the workspace open and the goal completed. The close prompt warns that Pi,
+supervised jobs, and processes in other terminal panes will stop; closing is not
+suspension. Files, the jj workspace, plans, and saved Pi history are preserved.
+
+Closing uses the same session checkpoint, persistence checks, and lifecycle gate
+as parking, but retains `done` status. A failed or uncertain close does not undo
+completion or automatically retry; inspect the workspace and rerun `/goal-done`
+if needed. Non-interactive runs cannot confirm completion or closure. Regression
+tests mock cmux; no live workspace closure is needed to test this flow.
+
 ## Parking and resuming
 
 Closing is termination, not suspension. Parking always asks for confirmation: the supervisor can report its running-job count, but cannot rule out Pi `!` commands or jobs in sibling terminals. Cancel leaves the goal and processes unchanged. The command refuses ephemeral/missing session files and busy or changed sessions. A non-model checkpoint preserves the active session branch; the file is validated and flushed, then SQLite records the parked state **before** the close RPC. A failed/uncertain close leaves that saved state recoverable; it does not claim the workspace disappeared.
@@ -302,6 +316,6 @@ The extension connects directly to `CMUX_SOCKET_PATH` using cmux's newline-delim
 - Independent versus stacked ancestry is shown in that confirmation.
 - Pi and Fish surfaces are created atomically from one cmux layout, avoiding a follow-up split readiness race. A failed cmux launch never deletes the jj workspace; the goal is retained with `error` status for manual recovery.
 - At most one goal can be active globally; SQLite enforces the invariant even across concurrent Pi sessions.
-- Explicit parking saves and closes after confirmation; completion and transactional parking of other goals are logical only. None deletes files or saved history.
+- Explicit parking saves and closes after confirmation. Completion offers a separate close confirmation and retains `done` status either way; transactional parking of other goals remains logical only. None deletes files or saved history.
 - Deletion is separately confirmed and fail-closed. It only accepts completed, non-current, forked goals under `PI_GOAL_WORKSPACES_DIR`; rejects open cmux workspaces, symlinked paths, and nonempty jj changes; then forgets the jj workspace, removes its directory, and transactionally deletes the registry record and dependent progress/run data.
 - The extension does not create PRs, push changes, or merge anything.
