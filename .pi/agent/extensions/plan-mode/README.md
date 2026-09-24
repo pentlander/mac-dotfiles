@@ -18,6 +18,9 @@ Exploration mode. Code writes are blocked; `.md` writes and durable plan bookkee
 - Read-only bash commands (cat, grep, git log, etc.)
 - Available read-only tools (read, code_nav, semantic_search, etc.)
 - `goal_plan` for durable plan bookkeeping (not permission to implement the plan)
+- `auto_review` for read-only review and bounded feedback; its `describe` action
+  can repair title/body metadata for an explicit touched or selected jj change
+  without enabling general jj mutations or non-Markdown writes
 
 ## Plan storage
 

@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "model": "openai-codex/gpt-6-astra",
+  "thinking": "xhigh",
+  "maxRounds": 3,
+  "timeoutSeconds": 600
+}
