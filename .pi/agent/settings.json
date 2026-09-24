@@ -1,8 +1,8 @@
 {
-  "lastChangelogVersion": "0.85.1",
-  "defaultThinkingLevel": "xhigh",
+  "lastChangelogVersion": "0.87.1",
+  "defaultThinkingLevel": "high",
   "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-6-astra",
+  "defaultModel": "gpt-6-sol",
   "theme": "dark",
   "extensions": [
     "-extensions/jetbrains-bridge/index.ts"
