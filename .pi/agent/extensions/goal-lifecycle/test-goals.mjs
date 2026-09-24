@@ -28,6 +28,8 @@ const lifecycleState = await jiti.import("./lifecycle-state.ts");
 const { openWorkflowDatabase } = await import("../../lib/workflow-store.mjs");
 const planMode = await jiti.import("../plan-mode/index.ts", { default: true });
 const cmuxHelpers = await jiti.import("../../lib/cmux-rpc.ts");
+const handoffs = await jiti.import("./handoff.ts");
+const stopStore = await import("../../lib/goal-stop-store.mjs");
 
 function fixture(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-lifecycle-"));
@@ -394,7 +396,7 @@ test("runtime and launch claims reject duplicates, survive reload, and acknowled
     db.prepare("DELETE FROM goal_runtimes WHERE goal_id = ?").run(target.id);
     lifecycleState.assertGoalStopped(target.id);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_resume_claims").get().n, 0);
-    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 6);
+    assert.equal(db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get().v, 8);
     assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
     db.close();
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
@@ -854,6 +856,75 @@ test("goal_fork preserves child startup bindings written before cmux acknowledge
     const goal = registry.readGoal(result.details.goalId);
     assert.equal(goal.pi.sessionId, "new-session"); assert.equal(goal.pi.sessionFile, "/saved/child.jsonl");
     assert.equal(goal.cmux.surfaceId, "startup-surface"); assert.equal(goal.status, "active");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+for (const ancestry of ["stacked", "independent"]) {
+  test(`goal_fork persists ${ancestry} handoff before launch and requests a one-shot child turn`, async () => {
+    const input = { objective: "Evaluate selectors", context: "Baseline is estimated, not exact", constraints: ["No paid experiments yet"],
+      nextAction: "Prepare a draft for review", references: ["README.md"] };
+    let launchHandoff;
+    const app = fixture({ rpc: async (method, params) => {
+      if (method === "workspace.create") launchHandoff = handoffs.readGoalHandoff(params.workspace_env.PI_GOAL_ID);
+    } });
+    try {
+      const source = await attach(app); app.confirms.push(true);
+      const result = await agentFork(app, { name: "Select skills", ancestry, handoff: input });
+      assert.equal(result.details.handoffSaved, true); assert.equal(result.details.kickoffRequested, true);
+      assert.deepEqual(launchHandoff.data, input); assert.equal(launchHandoff.sourceGoalId, source.id);
+      assert.equal(launchHandoff.sourceSessionId, "session-test"); assert.equal(launchHandoff.sourceEntryId, "assistant-entry");
+      assert.match(app.confirmPrompts[0][1], /automatically start an agent turn/);
+      assert.match(app.confirmPrompts[0][1], /No paid experiments yet/);
+      const launch = app.cmuxCalls.find(c => c.method === "workspace.create");
+      const command = launch.params.layout.children[0].pane.surfaces[0].command;
+      assert.match(command, /-- '\/goal-handoff-start'$/);
+      assert.doesNotMatch(command, /Baseline|No paid|selectors/);
+      assert.deepEqual(Object.keys(launch.params.workspace_env), ["PI_GOAL_ID"]);
+      assert.equal(handoffs.readGoalHandoff(source.id), undefined);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  });
+}
+
+test("invalid and declined handoffs do not create workspaces, and confirmation freezes a copy", async () => {
+  const app = fixture();
+  try {
+    await attach(app);
+    await assert.rejects(agentFork(app, { name: "Bad", ancestry: "stacked", handoff: { objective: "x".repeat(1001) } }), /Handoff text/);
+    assert.equal(app.confirmPrompts.length, 0);
+    app.confirms.push(false);
+    const input = { objective: "original", constraints: ["original constraint"] };
+    assert.equal((await agentFork(app, { name: "Cancel", ancestry: "stacked", handoff: input })).details.status, "cancelled");
+    assert.equal(app.calls.some(c => c.args.includes("add")), false);
+    app.ctx.ui.confirm = async () => { input.objective = "mutated"; input.constraints[0] = "mutated"; return true; };
+    const result = await agentFork(app, { name: "Frozen", ancestry: "stacked", handoff: input });
+    assert.deepEqual(handoffs.readGoalHandoff(result.details.goalId).data, { objective: "original", constraints: ["original constraint"] });
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("failed handoff persistence stops before cmux launch and retains recovery state", async () => {
+  const app = fixture();
+  try {
+    await attach(app); const db = openWorkflowDatabase();
+    db.exec("CREATE TRIGGER deny_handoff BEFORE INSERT ON goal_handoffs BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END"); db.close();
+    app.confirms.push(true);
+    await assert.rejects(agentFork(app, { name: "Handoff", ancestry: "stacked", handoff: { objective: "test" } }), error => {
+      const receipt = JSON.parse(error.message); assert.equal(receipt.recoveryRequired, true);
+      assert.equal(receipt.handoffSaved, undefined); assert.equal(registry.readGoal(receipt.goalId).status, "error");
+      assert.match(receipt.message, /Handoff could not be saved/); assert.doesNotMatch(receipt.message, /PRIVATE/); return true;
+    });
+    assert.equal(app.cmuxCalls.some(c => c.method === "workspace.create"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("lost cmux acknowledgement preserves the handoff without claiming kickoff completion", async () => {
+  const app = fixture({ rpc: async method => { if (method === "workspace.create") throw Error("uncertain"); } });
+  try {
+    await attach(app); app.confirms.push(true);
+    await assert.rejects(agentFork(app, { name: "Handoff", ancestry: "stacked", handoff: { objective: "test" } }), error => {
+      const receipt = JSON.parse(error.message); assert.equal(receipt.handoffSaved, true); assert.equal(receipt.kickoffRequested, undefined);
+      assert.equal(handoffs.readGoalHandoff(receipt.goalId).data.objective, "test"); return true;
+    });
+    assert.equal(app.cmuxCalls.filter(c => c.method === "workspace.create").length, 1);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
@@ -1974,6 +2045,161 @@ test("receipt decision retention and unlinks expose removed state rather than si
     const receipt = receipts.progressReceipt("add_decision", before, after);
     assert.match(receipt, /Decision new-id: No publishing/);
     assert.match(receipt, /Decision removed by retention old-id: No deletion/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal stops are goal/session linked, distinct from turns, derived categories, and deduplicated", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    await app.events.get("session_start")({}, app.ctx);
+    await app.events.get("turn_end")({ messageEntryId: "assistant-entry", outcome: "completed" }, app.ctx);
+    await app.tools.get("goal_stop").execute("stop", { reason: "permission_required" }, undefined, undefined, app.ctx);
+    await app.events.get("agent_before_settle")({ outcome: "completed" }, app.ctx);
+    await app.events.get("agent_settled")({}, app.ctx);
+    await app.events.get("agent_settled")({}, app.ctx); // Duplicate notification must not create another stop.
+    const rows = stopStore.listGoalStopEvents({ goalId: goal.id });
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map((row) => row.eventType), ["execution_stop", "turn_end"]);
+    assert.equal(rows[0].reason, "permission_required");
+    assert.equal(rows[0].category, "needs_a_person");
+    assert.equal(rows[1].turnStatus, "normal");
+    assert.equal(rows[0].goalId, goal.id);
+    assert.equal(rows[0].sessionId, "session-test");
+    assert.equal(rows[0].entryId, "assistant-entry");
+    assert.deepEqual(JSON.parse((await app.tools.get("goal_stop_log").execute("query", { action: "list", goalId: goal.id }, undefined, undefined, app.ctx)).content[0].text), rows);
+    assert.deepEqual(stopStore.listGoalStopEvents({ goalId: goal.id, before: rows[0].cursor }).map((row) => row.eventType), ["turn_end"]);
+    assert.equal(stopStore.summarizeGoalStops(goal.id).find((row) => row.reason === "permission_required").count, 1);
+    const db = openWorkflowDatabase();
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM schema_migrations WHERE version=9").get().n, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_stop_event_sources").get().n, 2);
+      assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM goal_stop_events").all()), /The plan looks good/);
+    } finally { db.close(); }
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("undeclared, interrupted, and shutdown events never invent completion; acceptance requires user action", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    await app.events.get("session_start")({}, app.ctx);
+    await assert.rejects(app.tools.get("goal_stop").execute("stop", { reason: "accepted" }, undefined, undefined, app.ctx), /Acceptance requires/);
+    await assert.rejects(app.tools.get("goal_stop").execute("stop", { reason: "plan_complete" }, undefined, undefined, app.ctx), /completed plan/);
+    await app.tools.get("goal_stop").execute("stop", { reason: "ready_for_review" }, undefined, undefined, app.ctx);
+    await app.events.get("turn_end")({ messageEntryId: "assistant-entry", outcome: "aborted" }, app.ctx);
+    await app.events.get("agent_before_settle")({ outcome: "aborted" }, app.ctx);
+    await app.events.get("agent_settled")({}, app.ctx);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].reason, "unknown");
+    await app.events.get("session_shutdown")({ reason: "reload" }, app.ctx);
+    await app.events.get("session_shutdown")({ reason: "reload" }, app.ctx);
+    const rows = stopStore.listGoalStopEvents({ goalId: goal.id });
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].category, "uncertain");
+    assert.equal(rows[1].turnStatus, "aborted");
+    app.confirms.push(true);
+    await app.commands.get("goal-done").handler("", app.ctx);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].reason, "accepted");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("plan_complete requires an explicitly completed plan, not a completed task or phase", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = planHelpers.createGoalPlan(goal.id, planInput, [{ title: "Deliver", acceptance: "Verified" }], planSource);
+    plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "in_progress" } });
+    plan = changePlan(plan, { action: "update_phase", phase: "1", phaseData: { state: "completed", note: "Verified" } });
+    await assert.rejects(app.tools.get("goal_stop").execute("stop", { reason: "plan_complete" }, undefined, undefined, app.ctx), /completed plan/);
+    plan = changePlan(plan, { action: "set_state", state: "completed" });
+    assert.equal(plan.state, "completed");
+    await app.tools.get("goal_stop").execute("stop", { reason: "plan_complete" }, undefined, undefined, app.ctx);
+    await app.events.get("turn_end")({ messageEntryId: "assistant-entry", outcome: "completed" }, app.ctx);
+    await app.events.get("agent_settled")({}, app.ctx);
+    const rows = stopStore.listGoalStopEvents({ goalId: goal.id });
+    assert.equal(rows[0].reason, "plan_complete");
+    assert.equal(rows[0].category, "finished");
+    assert.equal(rows[1].turnStatus, "normal");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("pre-existing goal telemetry schema and historical events remain readable without claiming its migration version", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const db = openWorkflowDatabase();
+    try {
+      db.exec(`CREATE TABLE goal_stop_events (
+        sequence INTEGER PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL, occurred_at TEXT NOT NULL,
+        event_kind TEXT NOT NULL CHECK(event_kind IN ('execution_stop','turn_end')),
+        reason_code TEXT NOT NULL, execution_state TEXT, execution_revision INTEGER,
+        dedupe_key TEXT NOT NULL UNIQUE) STRICT`);
+      db.prepare(`INSERT INTO goal_stop_events(goal_id,session_id,occurred_at,event_kind,reason_code,dedupe_key)
+        VALUES (?,?,?,?,?,?)`).run(goal.id, "prior-session", "2026-09-20T12:00:00.000Z", "execution_stop", "blocked_question", "a".repeat(64));
+      db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES (9,?)").run(new Date().toISOString());
+      stopStore.migrateGoalStops(db);
+    } finally { db.close(); }
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].category, "needs_a_person");
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].entryId, null);
+    assert.equal(stopStore.existingGoalStopCollector(), true);
+    const registered = [];
+    const stop = await jiti.import("./stop-telemetry.ts");
+    stop.registerGoalStopTelemetry({ registerTool: (tool) => registered.push(tool.name), on() {} }, () => goal);
+    assert.deepEqual(registered, ["goal_stop_log"]);
+    await app.events.get("agent_settled")({}, app.ctx);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id }).length, 1);
+    await assert.rejects(app.tools.get("goal_stop").execute("stop", { reason: "permission_required" }, undefined, undefined, app.ctx), /existing goal telemetry collector/);
+    const rows = stopStore.listGoalStopEvents({ goalId: goal.id });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].reason, "blocked_question");
+    const inspect = openWorkflowDatabase();
+    try { assert.equal(inspect.prepare("SELECT COUNT(*) AS n FROM schema_migrations WHERE version=9").get().n, 1); }
+    finally { inspect.close(); }
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal stop migration is idempotent, malformed events are rejected, and deletion cascades", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const db = openWorkflowDatabase();
+    try { stopStore.migrateGoalStops(db); stopStore.migrateGoalStops(db); }
+    finally { db.close(); }
+    assert.throws(() => stopStore.appendGoalStopEvent({ id: "bad", goalId: goal.id, sessionId: "session-test",
+      occurredAt: new Date().toISOString(), eventType: "execution_stop", reason: "arbitrary_private_text" }), /Invalid stop/);
+    await app.events.get("agent_settled")({}, app.ctx);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id }).length, 1);
+    app.ctx.sessionManager.getLeafId = () => null;
+    await app.events.get("agent_settled")({}, app.ctx);
+    await app.events.get("agent_settled")({}, app.ctx);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id }).length, 3);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id })[0].entryId, null);
+    const db2 = openWorkflowDatabase();
+    try { db2.prepare("DELETE FROM goals WHERE id=?").run(goal.id); }
+    finally { db2.close(); }
+    assert.equal(stopStore.listGoalStopEvents({ goalId: goal.id }).length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("stop references survive missing history and do not collide across goals", async () => {
+  const app = fixture();
+  try {
+    const first = await attach(app);
+    const second = { ...first, id: "goal-two", name: "Second goal", status: "parked",
+      jj: { ...first.jj, workspaceRoot: `${first.jj.workspaceRoot}-two` },
+      cmux: { workspaceId: "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC" }, pi: {} };
+    registry.writeGoal(second);
+    const stop = await jiti.import("./stop-telemetry.ts");
+    stop.recordGoalStop(first, app.ctx, "external_dependency");
+    stop.recordGoalStop(second, app.ctx, "clarification_required");
+    fs.rmSync(app.sessionFile);
+    assert.deepEqual(stopStore.listGoalStopEvents({ goalId: first.id }).map((row) => row.reason), ["external_dependency"]);
+    assert.deepEqual(stopStore.listGoalStopEvents({ goalId: second.id }).map((row) => row.reason), ["clarification_required"]);
+    assert.equal(stopStore.listGoalStopEvents({ goalId: first.id })[0].entryId, "assistant-entry");
+    assert.equal(stopStore.listGoalStopEvents().length, 2);
+    assert.equal(stopStore.summarizeGoalStops().filter((row) => row.eventType === "execution_stop").length, 2);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 

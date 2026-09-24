@@ -12,7 +12,9 @@ import {
 } from "../../lib/cmux-rpc.js";
 import { registerGoalProgress } from "./progress.js";
 import { registerGoalHistory } from "./history-tools.js";
+import { HandoffParams, registerGoalHandoff, saveGoalHandoff, validateHandoff, type GoalHandoffData } from "./handoff.js";
 import { rememberGoalSession } from "./history-store.js";
+import { recordGoalStop, registerGoalStopTelemetry } from "./stop-telemetry.js";
 import { claimGoalRuntime } from "./lifecycle-state.js";
 import { listOpenGoalWorkspaces, parkGoalWorkspace, resumeGoalWorkspace } from "./workspace-lifecycle.js";
 import {
@@ -47,6 +49,7 @@ interface ParsedGoalArgs {
 interface ParsedForkArgs {
   name: string;
   ancestry?: Exclude<GoalAncestry, "existing">;
+  handoff?: GoalHandoffData;
 }
 
 interface ForkOutcome {
@@ -57,6 +60,8 @@ interface ForkOutcome {
   workspaceId?: string;
   ancestry?: ParsedForkArgs["ancestry"];
   recoveryRequired?: boolean;
+  handoffSaved?: boolean;
+  kickoffRequested?: boolean;
 }
 
 const STATUS_KEY = "goal";
@@ -416,6 +421,8 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       if (!confirmed) return;
       const done = updateGoal(goal.id, (current) => withUpdate(current, { status: "done" }));
       if (!done) return;
+      try { recordGoalStop(done, ctx, "accepted", randomUUID()); }
+      catch { ctx.ui.notify("Goal was completed, but its stop telemetry could not be saved.", "warning"); }
       await showGoalStatus(cmux, done);
       ctx.ui.notify(`Completed goal: ${done.name}`, "info");
     },
@@ -598,6 +605,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     let mutationStarted = false;
     const receipt: Partial<ForkOutcome> = {};
     try {
+      const handoff = parsed.handoff === undefined ? undefined : validateHandoff(parsed.handoff);
       let name = firstString(parsed.name, 80);
       if (parsed.name && !name) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
       if (!name) name = firstString(await ctx.ui.input("New goal name", "Short goal name", { signal }), 80);
@@ -631,6 +639,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           `Ancestry: ${ancestryText}`,
           `jj workspace: ${destination}`,
           "A new cmux workspace will launch one Pi surface and one Fish surface. The current goal will be parked.",
+          ...(handoff ? ["The child will automatically start an agent turn with this local handoff. Separate plan/experiment approvals still apply:", JSON.stringify(handoff, null, 2)] : []),
         ].join("\n"),
         { signal },
       );
@@ -698,11 +707,22 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         externalRuns: [],
       });
 
+      if (handoff) {
+        try {
+          saveGoalHandoff(id, handoff, { sourceGoalId: source.id, sourceSessionId: ctx.sessionManager.getSessionId(),
+            sourceEntryId: ctx.sessionManager.getLeafId() });
+          receipt.handoffSaved = true;
+        } catch (error) {
+          updateGoal(goal.id, current => withUpdate(current, { status: "error" }));
+          throw new Error("Handoff could not be saved; cmux launch was not started.");
+        }
+      }
+
       const layout = JSON.stringify({
         direction: "vertical",
         split: 2 / 3,
         children: [
-          { pane: { surfaces: [{ type: "terminal", command: `exec pi --name ${shellQuote(name)}` }] } },
+          { pane: { surfaces: [{ type: "terminal", command: `exec pi --name ${shellQuote(name)}${handoff ? " -- '/goal-handoff-start'" : ""}` }] } },
           { pane: { surfaces: [{ type: "terminal", command: "exec fish -l" }] } },
         ],
       });
@@ -727,6 +747,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
 
       receipt.workspaceId = created.workspaceId;
+      if (handoff) receipt.kickoffRequested = true;
       // Child startup may already have bound its session while workspace.create was in flight.
       const bound = updateGoal(goal.id, current => {
         if (current.cmux.workspaceId !== `pending-${id}` && current.cmux.workspaceId !== created.workspaceId) {
@@ -761,16 +782,18 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   pi.registerTool({
     name: "goal_fork",
     label: "Fork goal workspace",
-    description: "Create a new goal with an isolated jj workspace and focused cmux Pi/Fish workspace, after interactive confirmation. Independent shares the confirmed source commit's parents; stacked builds on it. Omit ancestry to ask the user. The source workspace and jobs stay open; its goal is logically parked. Starts a fresh Pi session, not a conversation clone. Returns created/cancelled or a failure with recovery details; never automatically retry a partial creation.",
+    description: "Create a new goal with an isolated jj workspace and focused cmux Pi/Fish workspace, after interactive confirmation. Independent shares the confirmed source commit's parents; stacked builds on it. Omit ancestry to ask the user. The source workspace and jobs stay open; its goal is logically parked. Starts a fresh Pi session, not a conversation clone. Optional bounded handoff is saved locally and automatically starts the child's first agent turn, once per goal; it does not approve a plan or external experiment. Returns created/cancelled or a failure with recovery details; never automatically retry a partial creation.",
     promptSnippet: "Create a confirmed goal with isolated jj and cmux workspaces",
     promptGuidelines: [
       "Use goal_fork only when the user asks to create a separate goal/workspace. It does not fork the conversation history.",
       "Preserve goal_fork's interactive confirmation; omit ancestry when the user has not chosen independent versus stacked.",
       "Do not automatically retry goal_fork after partial or uncertain creation; inspect the reported goal/workspace first.",
+      "Use goal_fork handoff for concise verified context, objective, constraints, next action and source references. Never copy transcripts, prompts, raw tool output, credentials or private reasoning; inherited context is not new approval.",
     ],
     parameters: Type.Object({
       name: Type.String({ minLength: 1, maxLength: 80, description: "Short goal name; at most 80 UTF-8 bytes, no control characters" }),
       ancestry: Type.Optional(StringEnum(["independent", "stacked"] as const)),
+      handoff: Type.Optional(HandoffParams),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!firstString(params.name, 80)) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
@@ -804,7 +827,9 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   });
   // Bind the recreated workspace before refreshing its todos and generated plan views.
   registerGoalHistory(pi, currentGoal);
+  registerGoalHandoff(pi, currentGoal);
   registerGoalProgress(pi, cmux, currentGoal);
+  registerGoalStopTelemetry(pi, currentGoal);
 }
 
 export {
