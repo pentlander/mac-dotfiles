@@ -12,7 +12,7 @@ import {
 } from "../../lib/cmux-rpc.js";
 import { registerGoalProgress } from "./progress.js";
 import { registerGoalHistory } from "./history-tools.js";
-import { HandoffParams, registerGoalHandoff, saveGoalHandoff, validateHandoff, type GoalHandoffData } from "./handoff.js";
+import { HandoffParams, registerGoalHandoff, saveGoalHandoff, validateHandoff, saveGoalDescription, validateGoalDescription, type GoalHandoffData } from "./handoff.js";
 import { rememberGoalSession } from "./history-store.js";
 import { recordGoalStop, registerGoalStopTelemetry } from "./stop-telemetry.js";
 import { claimGoalRuntime } from "./lifecycle-state.js";
@@ -49,7 +49,14 @@ interface ParsedGoalArgs {
 interface ParsedForkArgs {
   name: string;
   ancestry?: Exclude<GoalAncestry, "existing">;
+  description?: string;
   handoff?: GoalHandoffData;
+}
+
+interface ParsedNewArgs {
+  name: string;
+  repository?: string;
+  description?: string;
 }
 
 interface ForkOutcome {
@@ -61,6 +68,7 @@ interface ForkOutcome {
   ancestry?: ParsedForkArgs["ancestry"];
   recoveryRequired?: boolean;
   handoffSaved?: boolean;
+  descriptionSaved?: boolean;
   kickoffRequested?: boolean;
 }
 
@@ -105,8 +113,10 @@ function tokenize(value: string): string[] {
       continue;
     }
     if (character === "'" || character === '"') {
-      if (started && token.length > 0) token += character;
-      else quote = character;
+      // Equals-form option values may start with a quote after the option prefix.
+      // Leave apostrophes in ordinary names (e.g. O'Brien) as literal text.
+      if (!started || token === "--description=" || token === "--repo=") quote = character;
+      else token += character;
       started = true;
       continue;
     }
@@ -148,23 +158,39 @@ function parseGoalArgs(value: string): ParsedGoalArgs {
   return { name: name.join(" ").trim(), ...(repository ? { repository } : {}) };
 }
 
-function parseForkArgs(value: string): ParsedForkArgs {
+function parseCreationArgs(value: string, allowRepo: boolean): ParsedForkArgs & ParsedNewArgs {
   const words = tokenize(value);
   const name: string[] = [];
   let ancestry: ParsedForkArgs["ancestry"];
-  for (const word of words) {
-    if (word === "--stacked" || word === "--independent") {
+  let repository: string | undefined;
+  let description: string | undefined;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index];
+    if (!allowRepo && (word === "--stacked" || word === "--independent")) {
       const selected = word.slice(2) as ParsedForkArgs["ancestry"];
       if (ancestry && ancestry !== selected) throw new Error("Choose either --stacked or --independent");
       ancestry = selected;
+    } else if (word === "--description" || (allowRepo && word === "--repo")) {
+      const value = words[++index];
+      if (!value || value.startsWith("--")) throw new Error(`${word} requires a value`);
+      if (word === "--description") description = value;
+      else repository = value;
+    } else if (word.startsWith("--description=") || (allowRepo && word.startsWith("--repo="))) {
+      const [option, ...parts] = word.split("=");
+      const value = parts.join("=");
+      if (!value) throw new Error(`${option} requires a value`);
+      if (option === "--description") description = value;
+      else repository = value;
     } else if (word.startsWith("--")) {
       throw new Error(`Unknown option: ${word}`);
-    } else {
-      name.push(word);
-    }
+    } else name.push(word);
   }
-  return { name: name.join(" ").trim(), ...(ancestry ? { ancestry } : {}) };
+  return { name: name.join(" ").trim(), ...(ancestry ? { ancestry } : {}),
+    ...(repository ? { repository } : {}), ...(description ? { description } : {}) };
 }
+
+function parseForkArgs(value: string): ParsedForkArgs { return parseCreationArgs(value, false); }
+function parseNewArgs(value: string): ParsedNewArgs { return parseCreationArgs(value, true); }
 
 function normalizedPath(value: string): string {
   if (value === "~") return process.env.HOME || value;
@@ -603,24 +629,26 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     },
   });
 
-  async function forkGoal(parsed: ParsedForkArgs, ctx: ExtensionContext, signal?: AbortSignal): Promise<ForkOutcome> {
-    const cancelled = (): ForkOutcome => ({ status: "cancelled", message: "Goal fork cancelled; no workspace created." });
+  async function createGoal(parsed: ParsedForkArgs & ParsedNewArgs, ctx: ExtensionContext, mode: "fork" | "new", signal?: AbortSignal, askDescription = false): Promise<ForkOutcome> {
+    const cancelled = (): ForkOutcome => ({ status: "cancelled", message: "Goal creation cancelled; no workspace created." });
     if (signal?.aborted) return cancelled();
     if (!ctx.hasUI) return { status: "failed", message: "Goal creation requires interactive confirmation." };
     if (lifecycleBusy) return { status: "failed", message: "A goal lifecycle command is already running." };
-    const source = currentGoal(ctx);
-    if (!source) return { status: "failed", message: "Attach the current workspace with /goal before creating another goal." };
+    const source = mode === "fork" ? currentGoal(ctx) : null;
+    if (mode === "fork" && !source) return { status: "failed", message: "Attach the current workspace with /goal before creating another goal." };
+    if (mode === "new" && !parsed.repository) return { status: "failed", message: "Usage: /goal-new [name] --repo <jj-repository-path> [--description <text>]" };
     lifecycleBusy = true;
     let mutationStarted = false;
     const receipt: Partial<ForkOutcome> = {};
     try {
       const handoff = parsed.handoff === undefined ? undefined : validateHandoff(parsed.handoff);
+      let description = parsed.description === undefined ? undefined : validateGoalDescription(parsed.description);
       let name = firstString(parsed.name, 80);
       if (parsed.name && !name) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
       if (!name) name = firstString(await ctx.ui.input("New goal name", "Short goal name", { signal }), 80);
       if (!name || signal?.aborted) return cancelled();
 
-      let ancestry = parsed.ancestry;
+      let ancestry = mode === "new" ? "independent" as const : parsed.ancestry;
       if (!ancestry) {
         const choice = await ctx.ui.select("Choose jj ancestry", [
           "Independent — share the current change's parent(s)",
@@ -632,7 +660,12 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
 
       if (ancestry !== "stacked" && ancestry !== "independent") throw new Error("Choose independent or stacked ancestry.");
-      const snapshot = await inspectJj(pi, source.jj.workspaceRoot);
+      if (askDescription && description === undefined) {
+        const entered = await ctx.ui.input("Goal description (optional)", "Describe the goal; leave blank to start idle", { signal });
+        if (entered === undefined || signal?.aborted) return cancelled();
+        if (entered.trim()) description = validateGoalDescription(entered);
+      }
+      const snapshot = await inspectJj(pi, mode === "new" ? parsed.repository! : source!.jj.workspaceRoot);
       if (signal?.aborted) return cancelled();
       const id = randomUUID();
       const slug = slugifyGoalName(name);
@@ -645,22 +678,26 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         "Create goal workspace?",
         [
           `Goal: ${name}`,
+          `Repository: ${snapshot.repositoryRoot}`,
           `Ancestry: ${ancestryText}`,
           `jj workspace: ${destination}`,
-          "A new cmux workspace will launch one Pi surface and one Fish surface. The current goal will be parked.",
+          `A new cmux workspace will launch one Pi surface and one Fish surface.${mode === "fork" ? " The current goal will be parked." : " The caller stays open; any currently active goal becomes logically parked."}`,
+          ...(description ? ["The child will automatically ask clarifying questions about scope before starting work:", description] : []),
           ...(handoff ? ["The child will automatically start an agent turn with this local handoff. Separate plan/experiment approvals still apply:", JSON.stringify(handoff, null, 2)] : []),
         ].join("\n"),
         { signal },
       );
       if (!confirmed || signal?.aborted) return cancelled();
-      const latest = currentGoal(ctx);
-      if (!latest || latest.id !== source.id || latest.jj.workspaceRoot !== source.jj.workspaceRoot
-        || latest.cmux.workspaceId !== source.cmux.workspaceId || latest.pi.sessionId !== source.pi.sessionId) {
-        throw new Error("Source goal changed while confirming; request a new fork.");
+      if (mode === "fork") {
+        const latest = currentGoal(ctx);
+        if (!latest || latest.id !== source!.id || latest.jj.workspaceRoot !== source!.jj.workspaceRoot
+          || latest.cmux.workspaceId !== source!.cmux.workspaceId || latest.pi.sessionId !== source!.pi.sessionId) {
+          throw new Error("Source goal changed while confirming; request a new fork.");
+        }
       }
-      const checked = await inspectJj(pi, source.jj.workspaceRoot);
+      const checked = await inspectJj(pi, snapshot.workspaceRoot);
       if (checked.commitId !== snapshot.commitId || checked.workspaceRoot !== snapshot.workspaceRoot
-        || checked.repositoryRoot !== snapshot.repositoryRoot) throw new Error("Source jj commit changed while confirming; request a new fork.");
+        || checked.repositoryRoot !== snapshot.repositoryRoot) throw new Error("Source jj commit changed while confirming; request a new goal.");
       if (signal?.aborted) return cancelled();
       // Pin the confirmed commit, not mutable @; workspace add accepts the full parent revset.
       const revision = ancestry === "stacked" ? snapshot.commitId : `${snapshot.commitId}-`;
@@ -718,7 +755,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
 
       if (handoff) {
         try {
-          saveGoalHandoff(id, handoff, { sourceGoalId: source.id, sourceSessionId: ctx.sessionManager.getSessionId(),
+          saveGoalHandoff(id, handoff, { sourceGoalId: source!.id, sourceSessionId: ctx.sessionManager.getSessionId(),
             sourceEntryId: ctx.sessionManager.getLeafId() });
           receipt.handoffSaved = true;
         } catch (error) {
@@ -727,11 +764,19 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         }
       }
 
+      if (description) {
+        try { saveGoalDescription(id, description); receipt.descriptionSaved = true; }
+        catch {
+          updateGoal(goal.id, current => withUpdate(current, { status: "error" }));
+          throw new Error("Description could not be saved; cmux launch was not started.");
+        }
+      }
+
       const layout = JSON.stringify({
         direction: "vertical",
         split: 2 / 3,
         children: [
-          { pane: { surfaces: [{ type: "terminal", command: `exec pi --name ${shellQuote(name)}${handoff ? " -- '/goal-handoff-start'" : ""}` }] } },
+          { pane: { surfaces: [{ type: "terminal", command: `exec pi --name ${shellQuote(name)}${description ? " -- '/goal-description-start'" : handoff ? " -- '/goal-handoff-start'" : ""}` }] } },
           { pane: { surfaces: [{ type: "terminal", command: "exec fish -l" }] } },
         ],
       });
@@ -756,7 +801,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
 
       receipt.workspaceId = created.workspaceId;
-      if (handoff) receipt.kickoffRequested = true;
+      if (handoff || description) receipt.kickoffRequested = true;
       // Child startup may already have bound its session while workspace.create was in flight.
       const bound = updateGoal(goal.id, current => {
         if (current.cmux.workspaceId !== `pending-${id}` && current.cmux.workspaceId !== created.workspaceId) {
@@ -768,7 +813,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       });
       if (!bound) throw new Error("Created goal record disappeared during launch.");
       await showAllGoalStatuses(cmux, ctx);
-      return { ...receipt, status: "created", message: `Created goal “${name}” at ${destination}. The source workspace stays open; its goal is logically parked.` };
+      return { ...receipt, status: "created", message: `Created goal “${name}” at ${destination}. The caller stays open${mode === "fork" ? "; its goal is logically parked" : ""}.` };
     } catch (error) {
       return { ...receipt, status: "failed", recoveryRequired: mutationStarted,
         message: `${error instanceof Error ? error.message : String(error)}${mutationStarted ? " Creation may be partial; inspect the reported workspace/goal before trying again. Do not automatically retry." : ""}` };
@@ -776,10 +821,10 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   }
 
   pi.registerCommand("goal-fork", {
-    description: "Create a confirmed jj + cmux + Pi goal. Usage: /goal-fork [name] [--independent|--stacked]",
+    description: "Create a confirmed jj + cmux + Pi goal. Usage: /goal-fork [name] [--independent|--stacked] [--description 'text']",
     handler: async (args, ctx) => {
       try {
-        const result = await forkGoal(parseForkArgs(args), ctx);
+        const result = await createGoal(parseForkArgs(args), ctx, "fork", undefined, true);
         const message = [result.message,
           ...(result.status === "failed" && result.workspaceRoot ? [`Workspace: ${result.workspaceRoot}`, `Goal ID: ${result.goalId}`] : []),
         ].join("\n");
@@ -788,25 +833,39 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     },
   });
 
+  pi.registerCommand("goal-new", {
+    description: "Create a goal in a provided jj repository. Usage: /goal-new [name] --repo <path> [--description 'text']",
+    handler: async (args, ctx) => {
+      try {
+        const result = await createGoal(parseNewArgs(args), ctx, "new", undefined, true);
+        ctx.ui.notify([result.message,
+          ...(result.status === "failed" && result.workspaceRoot ? [`Workspace: ${result.workspaceRoot}`, `Goal ID: ${result.goalId}`] : []),
+        ].join("\n"), result.status === "failed" ? "error" : "info");
+      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+    },
+  });
+
   pi.registerTool({
     name: "goal_fork",
     label: "Fork goal workspace",
-    description: "Create a new goal with an isolated jj workspace and focused cmux Pi/Fish workspace, after interactive confirmation. Independent shares the confirmed source commit's parents; stacked builds on it. Omit ancestry to ask the user. The source workspace and jobs stay open; its goal is logically parked. Starts a fresh Pi session, not a conversation clone. Optional bounded handoff is saved locally and automatically starts the child's first agent turn, once per goal; it does not approve a plan or external experiment. Returns created/cancelled or a failure with recovery details; never automatically retry a partial creation.",
+    description: "Create a new goal with an isolated jj workspace and focused cmux Pi/Fish workspace, after interactive confirmation. Independent shares the confirmed source commit's parents; stacked builds on it. Omit ancestry to ask the user. The source workspace and jobs stay open; its goal is logically parked. Starts a fresh Pi session, not a conversation clone. Optional description starts a first turn asking clarifying questions about scope before work; an optional bounded handoff supplies historical context. Neither approves a plan or external experiment. Returns created/cancelled or a failure with recovery details; never automatically retry a partial creation.",
     promptSnippet: "Create a confirmed goal with isolated jj and cmux workspaces",
     promptGuidelines: [
       "Use goal_fork only when the user asks to create a separate goal/workspace. It does not fork the conversation history.",
       "Preserve goal_fork's interactive confirmation; omit ancestry when the user has not chosen independent versus stacked.",
       "Do not automatically retry goal_fork after partial or uncertain creation; inspect the reported goal/workspace first.",
       "Use goal_fork handoff for concise verified context, objective, constraints, next action and source references. Never copy transcripts, prompts, raw tool output, credentials or private reasoning; inherited context is not new approval.",
+      "Use description to start a question-first turn. Clarify scope and boundaries before assuming a plan is approved; when both description and handoff are supplied, the description kickoff takes precedence.",
     ],
     parameters: Type.Object({
       name: Type.String({ minLength: 1, maxLength: 80, description: "Short goal name; at most 80 UTF-8 bytes, no control characters" }),
       ancestry: Type.Optional(StringEnum(["independent", "stacked"] as const)),
       handoff: Type.Optional(HandoffParams),
+      description: Type.Optional(Type.String({ minLength: 1, maxLength: 4000, description: "Goal description. Starts a first turn asking clarifying questions about scope before work; not plan approval." })),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!firstString(params.name, 80)) throw new Error("Goal names must be 1-80 UTF-8 bytes without control characters.");
-      const result = await forkGoal(params, ctx, signal);
+      const result = await createGoal(params, ctx, "fork", signal);
       if (result.status === "failed") throw new Error(JSON.stringify(result));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
@@ -844,6 +903,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
 export {
   canonicalRepositoryRoot,
   parseForkArgs,
+  parseNewArgs,
   parseGoalArgs,
   tokenize,
 };

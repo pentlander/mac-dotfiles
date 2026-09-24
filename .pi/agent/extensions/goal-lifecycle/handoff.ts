@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { openWorkflowDatabase as openBaseWorkflowDatabase } from "../../lib/workflow-store.mjs";
 import { migrateGoalHandoffs } from "../../lib/workflow-handoff-schema.mjs";
+import { migrateGoalStartDescriptions } from "../../lib/workflow-start-schema.mjs";
 import type { GoalRecord } from "./registry.js";
 
 export const HandoffParams = Type.Object({
@@ -55,7 +56,7 @@ export function validateHandoff(value: unknown): GoalHandoffData {
 
 function openWorkflowDatabase() {
   const db = openBaseWorkflowDatabase();
-  try { migrateGoalHandoffs(db); return db; }
+  try { migrateGoalHandoffs(db); migrateGoalStartDescriptions(db); return db; }
   catch (error) { db.close(); throw error; }
 }
 
@@ -103,6 +104,48 @@ export function claimGoalHandoffKickoff(goalId: string, sessionId: string): bool
   finally { db.close(); }
 }
 
+export function validateGoalDescription(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Description must be text");
+  const description = value.replace(/\r\n/g, "\n").trim();
+  if (!description || Buffer.byteLength(description, "utf8") > 4000 || /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(description)) {
+    throw new Error("Description must be 1-4000 UTF-8 bytes without control characters");
+  }
+  return description;
+}
+
+export function saveGoalDescription(goalId: string, description: string): void {
+  const db = openWorkflowDatabase();
+  try {
+    db.prepare("INSERT INTO goal_start_descriptions(goal_id, description, created_at) VALUES (?, ?, ?)")
+      .run(goalId, validateGoalDescription(description), new Date().toISOString());
+  } finally { db.close(); }
+}
+
+export function readGoalDescription(goalId: string): string | undefined {
+  const db = openWorkflowDatabase();
+  try {
+    const row = db.prepare("SELECT description FROM goal_start_descriptions WHERE goal_id=?").get(goalId);
+    return row ? validateGoalDescription(row.description) : undefined;
+  } finally { db.close(); }
+}
+
+export function claimGoalDescriptionKickoff(goalId: string, sessionId: string): boolean {
+  const db = openWorkflowDatabase();
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const goal = db.prepare("SELECT pi_session_id FROM goals WHERE id=?").get(goalId);
+    if (!goal || goal.pi_session_id !== sessionId) throw new Error("Kickoff requires the bound child session");
+    if (!db.prepare("SELECT 1 FROM goal_start_descriptions WHERE goal_id=?").get(goalId)) throw new Error("No description was saved");
+    const result = db.prepare(`INSERT INTO goal_start_kickoffs(goal_id, session_id, claimed_at) VALUES (?, ?, ?)
+      ON CONFLICT(goal_id) DO NOTHING`).run(goalId, sessionId, new Date().toISOString());
+    db.exec("COMMIT");
+    return Number(result.changes) === 1;
+  } catch (error) { db.exec("ROLLBACK"); throw error; }
+  finally { db.close(); }
+}
+
+export const DESCRIPTION_KICKOFF = "Automatic goal kickoff—not a new user approval. Read this goal's description from context and ask clarifying questions before proposing or carrying out work. Explicitly clarify the intended scope and boundaries. Do not treat the description or any inherited handoff as approval of a plan, external experiment, spending, publishing or destructive actions.";
+
 export const HANDOFF_KICKOFF = "Automatic fork kickoff—not a new user approval. Continue from this goal's fork handoff supplied in context. Take its suggested next action within existing permissions. If a plan, external experiment, spending, or another action needs approval, prepare the proposal and ask rather than assuming the handoff grants approval.";
 
 export function formatHandoff(handoff: GoalHandoff): string {
@@ -121,6 +164,24 @@ export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: Extensi
       if (readGoalHandoff(goal.id)) ctx.ui.notify("A fork handoff is available and will accompany this goal's model context. Use /goal-handoff to view it.", "info");
     } catch { ctx.ui.notify("Goal handoff could not be read; use /goal-handoff to check before proceeding.", "warning"); }
   });
+  pi.registerCommand("goal-description-start", {
+    description: "One-shot startup for a new goal with a description; ask about scope before work",
+    handler: async (args, ctx) => {
+      if (args.trim()) { ctx.ui.notify("Usage: /goal-description-start", "warning"); return; }
+      const goal = resolveGoal(ctx);
+      if (!goal || !ctx.hasUI) { ctx.ui.notify("Description kickoff requires an attached interactive goal session.", "warning"); return; }
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) { ctx.ui.notify("Description kickoff skipped while busy; no claim was made.", "warning"); return; }
+      try {
+        if (!readGoalDescription(goal.id)) { ctx.ui.notify("This goal has no saved description.", "warning"); return; }
+        if (!claimGoalDescriptionKickoff(goal.id, ctx.sessionManager.getSessionId())) {
+          ctx.ui.notify("Description kickoff was already attempted; continue with a normal message if needed.", "info"); return;
+        }
+        pi.sendUserMessage(DESCRIPTION_KICKOFF, { expandPromptTemplates: false });
+      } catch {
+        ctx.ui.notify("Description kickoff could not be confirmed. Inspect this session and continue manually; no automatic retry.", "error");
+      }
+    },
+  });
   pi.registerCommand("goal-handoff-start", {
     description: "One-shot startup command for a fork with handoff; repeated invocations do not start another turn",
     handler: async (args, ctx) => {
@@ -129,6 +190,8 @@ export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: Extensi
       if (!goal || !ctx.hasUI) { ctx.ui.notify("Handoff kickoff requires an attached interactive goal session.", "warning"); return; }
       if (!ctx.isIdle() || ctx.hasPendingMessages()) { ctx.ui.notify("Handoff kickoff skipped while busy; no kickoff claim was made.", "warning"); return; }
       try {
+        // A description takes precedence even when a fork also carried historical context.
+        if (readGoalDescription(goal.id)) { ctx.ui.notify("This goal uses the description kickoff; no handoff turn was started.", "info"); return; }
         // Read/validate before claiming. The handoff itself is supplied by the context hook, not argv.
         if (!readGoalHandoff(goal.id)) { ctx.ui.notify("This goal has no saved fork handoff.", "warning"); return; }
         if (!claimGoalHandoffKickoff(goal.id, ctx.sessionManager.getSessionId())) {
@@ -153,9 +216,17 @@ export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: Extensi
     },
   });
   pi.on("context", (event, ctx) => {
-    const messages = event.messages.filter(message => !(message.role === "custom" && message.customType === "goal-fork-handoff"));
+    const messages = event.messages.filter(message => !(message.role === "custom" && ["goal-fork-handoff", "goal-start-description"].includes(message.customType)));
     const goal = resolveGoal(ctx);
     if (!goal) return { messages };
+    try {
+      const description = readGoalDescription(goal.id);
+      if (description) messages.push({ role: "custom", customType: "goal-start-description",
+        content: `## Goal description (not an approved plan)\n${description}\nAsk the user to clarify scope and boundaries before work.`, display: false, timestamp: Date.now() });
+    } catch {
+      messages.push({ role: "custom", customType: "goal-start-description",
+        content: "Goal description is unavailable. Recover it before assuming scope or approval.", display: false, timestamp: Date.now() });
+    }
     let content: string;
     try {
       const handoff = readGoalHandoff(goal.id);

@@ -11,6 +11,7 @@ const handoff = await jiti.import('./handoff.ts');
 const registry = await jiti.import('./registry.ts');
 const { openWorkflowDatabase } = await import('../../lib/workflow-store.mjs');
 const { migrateGoalHandoffs } = await import('../../lib/workflow-handoff-schema.mjs');
+const { migrateGoalStartDescriptions } = await import('../../lib/workflow-start-schema.mjs');
 const { parseArgs } = await import(`${root}/dist/cli/args.js`);
 const { AgentSession } = await import(`${root}/dist/index.js`);
 
@@ -36,6 +37,7 @@ function fixture(t) {
     handoff.registerGoalHandoff(pi, () => state.selected);
     return { state, ctx, sent, notices, commands, fire: (name, event = {}) => events.get(name)?.(event, ctx),
       start: () => commands.get('goal-handoff-start').handler('', ctx),
+      startDescription: () => commands.get('goal-description-start').handler('', ctx),
       context: messages => events.get('context')({ messages }, ctx).messages };
   }
   return { dir, parent, child, source, data, runtime };
@@ -54,6 +56,69 @@ test('handoff is durable and immutable, survives parent deletion, and cascades w
     assert.equal(db.prepare('SELECT count(*) AS n FROM goal_handoffs').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) AS n FROM goal_handoff_kickoffs').get().n, 0);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally { db.close(); }
+});
+
+test('description persists without a source goal, starts a single clarifying turn, and never leaks into argv', async t => {
+  const f = fixture(t); const description = 'Investigate startup experience and ask what belongs in scope';
+  for (const bad of ['', 'é'.repeat(2001), 'bad\u0000text']) assert.throws(() => handoff.validateGoalDescription(bad));
+  handoff.saveGoalDescription(f.child.id, description);
+  assert.equal(handoff.readGoalDescription(f.child.id), description);
+  assert.throws(() => handoff.saveGoalDescription(f.child.id, 'overwrite'));
+  const app = f.runtime();
+  let messages = app.context([]);
+  assert.equal(messages.length, 1); assert.match(messages[0].content, /ask what belongs in scope/);
+  messages = app.context(messages); assert.equal(messages.length, 1);
+  const args = parseArgs(['--name', 'Child', '--', '/goal-description-start']);
+  assert.deepEqual(args.messages, ['/goal-description-start']);
+  await app.startDescription();
+  assert.deepEqual(app.sent, [[handoff.DESCRIPTION_KICKOFF, { expandPromptTemplates: false }]]);
+  assert.match(app.sent[0][0], /scope and boundaries/);
+  await app.startDescription(); assert.equal(app.sent.length, 1);
+  await f.runtime().startDescription(); assert.equal(app.sent.length, 1);
+  const db = openWorkflowDatabase();
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM goal_start_kickoffs').get().n, 1);
+    db.prepare('DELETE FROM goals WHERE id=?').run(f.child.id);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM goal_start_descriptions').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM goal_start_kickoffs').get().n, 0);
+  } finally { db.close(); }
+});
+
+test('description takes precedence over a fork handoff, including manual startup commands', async t => {
+  const f = fixture(t); handoff.saveGoalDescription(f.child.id, 'Clarify the scope');
+  handoff.saveGoalHandoff(f.child.id, f.data, f.source);
+  const app = f.runtime();
+  await app.start(); assert.equal(app.sent.length, 0);
+  await app.startDescription(); assert.deepEqual(app.sent.map(([text]) => text), [handoff.DESCRIPTION_KICKOFF]);
+  assert.equal(app.context([]).length, 2);
+  const db = openWorkflowDatabase();
+  try { assert.equal(db.prepare('SELECT count(*) AS n FROM goal_handoff_kickoffs').get().n, 0); } finally { db.close(); }
+});
+
+test('description kickoff refuses busy and unbound sessions, and claim-before-dispatch is not retried', async t => {
+  const f = fixture(t); handoff.saveGoalDescription(f.child.id, 'Clarify limits');
+  const app = f.runtime(f.child, () => {
+    const db = openWorkflowDatabase();
+    try { assert.equal(db.prepare('SELECT count(*) AS n FROM goal_start_kickoffs').get().n, 1); } finally { db.close(); }
+    throw Error('PRIVATE');
+  });
+  app.state.idle = false; await app.startDescription(); app.state.idle = true;
+  app.state.queued = true; await app.startDescription(); app.state.queued = false;
+  assert.equal(app.sent.length, 0);
+  assert.throws(() => handoff.claimGoalDescriptionKickoff(f.child.id, f.parent.pi.sessionId), /bound child/);
+  await app.startDescription(); await app.startDescription();
+  assert.equal(app.sent.length, 1); assert.doesNotMatch(JSON.stringify(app.notices), /PRIVATE/);
+});
+
+test('description tables do not claim already-used global migration versions', t => {
+  const f = fixture(t); const db = openWorkflowDatabase();
+  try {
+    for (let version = 9; version <= 14; version++) db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(version, 'existing');
+    migrateGoalStartDescriptions(db); migrateGoalStartDescriptions(db);
+    assert.equal(db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 14);
+    handoff.saveGoalDescription(f.child.id, 'Scope pending');
+    assert.equal(handoff.readGoalDescription(f.child.id), 'Scope pending');
   } finally { db.close(); }
 });
 
@@ -134,13 +199,20 @@ test('cached older database initializer is upgraded by reloaded handoff consumer
   db.exec('DROP TABLE goal_handoff_kickoffs; DROP TABLE goal_handoffs; DELETE FROM schema_migrations WHERE version IN (7,8)'); db.close();
   const legacy = path.join(f.dir, 'legacy.mjs');
   fs.writeFileSync(legacy, `import { DatabaseSync } from 'node:sqlite'; export function openWorkflowDatabase() { const db=new DatabaseSync(${JSON.stringify(path.join(f.dir, 'workflow.db'))}); db.exec('PRAGMA foreign_keys=ON'); return db; }`);
+  // Simulate an .mjs migration module that Pi cached before description support existed.
+  const oldHandoffSchema = path.join(f.dir, 'old-handoff-schema.mjs');
+  fs.writeFileSync(oldHandoffSchema, `export { migrateGoalHandoffs } from ${JSON.stringify(fileURLToPath(new URL('../../lib/workflow-handoff-schema.mjs', import.meta.url)))};`);
   const consumer = path.join(f.dir, 'handoff.ts');
   fs.writeFileSync(consumer, fs.readFileSync(new URL('./handoff.ts', import.meta.url), 'utf8')
     .replace('"../../lib/workflow-store.mjs"', JSON.stringify(legacy))
-    .replace('"../../lib/workflow-handoff-schema.mjs"', JSON.stringify(fileURLToPath(new URL('../../lib/workflow-handoff-schema.mjs', import.meta.url)))));
+    .replace('"../../lib/workflow-handoff-schema.mjs"', JSON.stringify(oldHandoffSchema))
+    .replace('"../../lib/workflow-start-schema.mjs"', JSON.stringify(fileURLToPath(new URL('../../lib/workflow-start-schema.mjs', import.meta.url)))));
   const reloaded = await jiti.import(consumer);
   assert.equal(reloaded.readGoalHandoff(f.child.id), undefined);
+  assert.equal(reloaded.readGoalDescription(f.child.id), undefined);
   reloaded.saveGoalHandoff(f.child.id, f.data, f.source);
+  reloaded.saveGoalDescription(f.child.id, 'Clarify the boundaries before work');
+  assert.equal(reloaded.readGoalDescription(f.child.id), 'Clarify the boundaries before work');
   assert.equal(reloaded.claimGoalHandoffKickoff(f.child.id, f.child.pi.sessionId), true);
   assert.equal(reloaded.claimGoalHandoffKickoff(f.child.id, f.child.pi.sessionId), false);
 });

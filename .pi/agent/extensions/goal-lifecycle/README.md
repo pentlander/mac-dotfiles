@@ -10,14 +10,17 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 - `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector.
 - `/goal-done` — confirm completion and clear the goal's native status, then optionally save and close its cmux workspace with a separate confirmation.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
-- `/goal-fork [name] [--independent|--stacked]` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
+- `/goal-new [name] --repo <path> [--description 'text']` — create an independent goal from the supplied jj repository's current change parents, without requiring an attached source goal. Confirm the new jj workspace and focused 2/3 Pi + 1/3 Fish cmux workspace.
+- `/goal-fork [name] [--independent|--stacked] [--description 'text']` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
+
+Both slash commands prompt for an optional description when `--description` is omitted. Submit a blank answer to create an idle child session, or cancel the prompt to cancel creation. An explicit `--description` skips the prompt. The agent-facing `goal_fork` tool does not prompt for an omitted description; its optional handoff behavior is unchanged.
 - `/goal-handoff` — inspect the bounded, immutable handoff saved for this goal, if any.
 - `/goal-plan` — open a read-only Markdown view of the goal's plans and progress in a native cmux pane.
 - `/goal-plan <plan-id>` — open a Markdown view of one plan, its phases, acceptance criteria, and progress.
 - `/goal-plan open [plan-id]` — alias for opening the Markdown view (no longer opens todos).
 - `/goal-plan todos` — project a compact phase/task view into cmux and open its native todo pane.
 
-`--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted, Pi asks which ancestry to use before the final creation confirmation.
+`--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted for `/goal-fork`, Pi asks which ancestry to use before the final creation confirmation. `/goal-new` always starts independently from the supplied repository workspace's confirmed current change; the caller stays open. Quote paths or descriptions containing spaces.
 
 ## Stop telemetry
 
@@ -64,6 +67,10 @@ Goal deletion cascades to its telemetry; query results retain no deleted goal's
 history. Reload Pi to make the new tool definitions available.
 
 ## Agent-initiated goal fork
+
+The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`. Both the tool and command accept an optional description; a description starts one first turn asking clarifying questions about scope and boundaries, before doing work. A handoff may also be provided with the tool; it remains historical context, not approval. If both are supplied, the description's question-first kickoff takes precedence.
+
+`/goal-new` works without a source goal: supply `--repo` pointing to a jj workspace, optionally give a name (otherwise it prompts), and optionally give `--description`. Creation pins the confirmed repository commit before adding the new workspace. Without a description, the new session starts idle. Failed or uncertain creation returns the intended workspace and ID for inspection; do not retry blindly. Descriptions are bounded to 4000 UTF-8 bytes and saved locally before cmux launch, never placed in argv or environment variables. Their startup command claims an at-most-once kickoff in SQLite; reload/resume cannot replay it. The first turn asks for clarification rather than assuming scope or plan approval.
 
 The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`:
 
@@ -159,7 +166,7 @@ It is explicitly historical: current user instructions and plans/progress take
 precedence. References are unverified hints, not automatic history links or expanded
 recovery scope. No handoff means no added context. Read failures are explicit.
 
-Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Consumers recheck
+Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Description and kickoff sidecar tables use no global migration number: deployed workflow databases already use versions 9–14 for other features. Consumers recheck
 both migrations so a cached pre-reload `.mjs` initializer cannot omit them. Tests
 cover bounds, persistence-before-launch, startup bindings, CLI command dispatch,
 kickoff deduplication/failure, context restoration, migration rollback and cascading

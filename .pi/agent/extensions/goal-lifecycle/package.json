@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test-goals.mjs test-history.mjs"
+    "test": "node --test test-goals.mjs test-history.mjs test-handoff.mjs"
   },
   "dependencies": {
     "typebox": "1.3.7"
