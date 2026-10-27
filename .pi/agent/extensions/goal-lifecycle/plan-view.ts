@@ -20,17 +20,17 @@ function inline(value: string): string {
 }
 
 export function renderGoalPlanView(goal: GoalRecord, progress: GoalProgress, plans: GoalPlan[]): string {
+  const hasNote = Boolean(progress.objective || progress.currentStep || progress.nextAction || progress.blocker);
   const lines = [
     `# ${inline(goal.name)}`,
     "> Read-only view generated from SQLite. Edits to this file are not saved to the plan.",
     "> Refreshes after goal plan/progress updates and when reopened. SQLite is authoritative.",
-    "", "## Current progress", "",
+    "", ...(hasNote ? ["## Goal resume note", ""] : []),
     ...(progress.objective ? [`**Objective:** ${inline(progress.objective)}`, ""] : []),
     ...(progress.currentStep ? [`**Current:** ${inline(progress.currentStep)}`, ""] : []),
     ...(progress.nextAction ? [`**Next:** ${inline(progress.nextAction)}`, ""] : []),
     ...(progress.blocker ? [`**Blocked:** ${inline(progress.blocker)}`, ""] : []),
-    `**Tasks:** ${progress.tasks.filter((task) => task.state === "completed").length}/${progress.tasks.length} completed. Task completion does not complete the plan.`,
-    "",
+    ...(progress.tasks.length ? [`**Checklist:** ${progress.tasks.filter((task) => task.state === "completed").length}/${progress.tasks.length} completed. Task completion does not complete the plan.`, ""] : []),
   ];
   if (!plans.length) lines.push("No durable plan has been saved for this goal yet.", "");
   for (const plan of plans) {

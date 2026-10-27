@@ -315,7 +315,9 @@ function excerpt(value: string, bytes: number): string {
 
 export function formatPlanBrief(plans: GoalPlan[]): string {
   if (!plans.length) return "";
-  const lines = ["## Durable plans", "SQLite is canonical. Use goal_plan show for full details; task completion never completes a phase or plan automatically."];
+  const unfinished = plans.filter((plan) => !["completed", "superseded"].includes(plan.state));
+  const lines = ["## Durable plans"];
+  if (unfinished.length) lines.push("For relevant work, read full plan details once per revision and reuse that result while available in context. Re-read after a revision change or compaction, not repeatedly for an unchanged plan. Task completion never completes a phase or plan automatically.");
   for (const plan of plans) {
     lines.push(`Plan ${plan.id.slice(0, 8)} r${plan.revision} [${plan.state}]: ${excerpt(plan.content.title, 160)}`);
     if (["completed", "superseded"].includes(plan.state)) continue;
@@ -326,7 +328,7 @@ export function formatPlanBrief(plans: GoalPlan[]): string {
   const selected = plans.find((plan) => plan.state === "active") ?? [...plans].reverse().find((plan) => plan.state === "draft");
   if (selected) {
     lines.push(`Working plan summary: ${excerpt(selected.content.summary, 600)}`);
-    if (selected.content.constraints) lines.push(`Constraints (read full plan before acting): ${excerpt(selected.content.constraints, 900)}`);
+    if (selected.content.constraints) lines.push(`Constraints${Buffer.byteLength(selected.content.constraints) > 900 ? " excerpt" : ""}: ${excerpt(selected.content.constraints, 900)}`);
     if (selected.content.acceptance) lines.push(`Success criteria: ${excerpt(selected.content.acceptance, 600)}`);
     for (const phase of selected.phases.filter((phase) => ["in_progress", "blocked"].includes(phase.state))) {
       lines.push(`Phase ${phase.id.slice(0, 8)} acceptance: ${excerpt(phase.acceptance, 400)}`);
@@ -355,8 +357,10 @@ export function formatGoalPlan(plan: GoalPlan): string {
 const ContentSchema = Type.Object({
   title: Type.Optional(Type.String()), summary: Type.Optional(Type.String()),
   scope: Type.Optional(Type.String()), approach: Type.Optional(Type.String()),
-  constraints: Type.Optional(Type.String()), acceptance: Type.Optional(Type.String()),
-  risks: Type.Optional(Type.String()), details: Type.Optional(Type.String()),
+  constraints: Type.Optional(Type.String({ description: "Optional confirmed, goal-specific requirements or exclusions from the user or authoritative project instructions. Do not invent a list of permissions or prohibitions; leave empty if none." })),
+  acceptance: Type.Optional(Type.String()),
+  risks: Type.Optional(Type.String({ description: "Unconfirmed assumptions, open questions, and potential problems belong here, not in constraints; they are not automatic blockers." })),
+  details: Type.Optional(Type.String()),
 });
 const PhaseSchema = Type.Object({
   title: Type.Optional(Type.String()), acceptance: Type.Optional(Type.String()),
@@ -429,10 +433,12 @@ const PlanParams = Type.Object({
 export function registerGoalPlans(pi: ExtensionAPI, resolveGoal: (ctx: ExtensionContext) => GoalRecord | null, afterMutation: (goal: GoalRecord) => Promise<string>): void {
   pi.registerTool({
     name: "goal_plan", label: "Goal plan",
-    description: "Read and maintain SQLite-backed plans, approach, constraints, success criteria, phases, and bounded revision history. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan. Mutations return compact change receipts; show reads the full plan. Use batch for 1–20 related single-plan mutations: one revision check, transaction, snapshot and receipt; any failure rolls back all operations.",
-    promptSnippet: "Maintain durable goal plans and phases",
+    description: "Optional SQLite-backed plans for work that warrants durable phases, constraints, or acceptance criteria; small tasks can skip a plan. Create drafts; activate only with a source reference to actual user approval. Existing-plan mutations require expectedRevision. Phase/task completion never auto-completes the plan. Mutations return compact change receipts; show reads the full plan. Use batch for 1–20 related single-plan mutations: one revision check, transaction, snapshot and receipt; any failure rolls back all operations.",
+    promptSnippet: "Optional durable plans for complex work",
     promptGuidelines: [
-      "Use goal_plan to persist agreed approaches and unfinished phases during ordinary work, not just flat tasks. Read full plan details before acting when the brief abbreviates constraints.",
+      "Skip goal_plan for small tasks that do not need a durable plan. For relevant work, read an existing plan's full details once per revision when the brief omits needed details. Reuse that result while it remains in context; call show again only after its revision changes or the result is lost to compaction/context limits. Never repeat show for the same unchanged plan without a reason.",
+      "Keep constraints optional and limited to confirmed, goal-relevant requirements or exclusions from the user or authoritative project instructions. Do not invent exhaustive permission lists or treat inferred preferences as prohibitions. Record unconfirmed assumptions and open questions as risks or details, not constraints; proceed with ordinary in-scope work unless a real dependency prevents progress.",
+      "Stay within the agreed goal; ask before major scope expansions or unrelated tasks. Existing approval gates for publishing, destructive actions, spending, and external experiments remain separate from the plan's constraints field.",
       "Use goal_plan batch for related single-plan updates instead of repeated calls. Operations run in order with normal guards; complete or pause a phase before starting its successor. Any error leaves the entire batch uncommitted.",
       "Use goal_plan revisions with concise visible outcomes only; never save private reasoning, credentials, prompts, commands, or raw tool output. Draft storage is not user approval.",
       "goal_plan scope edits return active plans to draft; reactivation requires actual approval. Record deferral reasons instead of dropping unfinished scope. Publishing/destructive operations retain their separate permission gates.",

@@ -4,6 +4,7 @@ import { openWorkflowDatabase as openBaseWorkflowDatabase } from "../../lib/work
 import { migrateGoalHandoffs } from "../../lib/workflow-handoff-schema.mjs";
 import { migrateGoalStartDescriptions } from "../../lib/workflow-start-schema.mjs";
 import type { GoalRecord } from "./registry.js";
+import { persistGoalContext, projectGoalContext } from "./context-state.js";
 
 export const HandoffParams = Type.Object({
   objective: Type.String({ minLength: 1, maxLength: 1000, description: "Desired outcome, not a claim of plan approval" }),
@@ -144,7 +145,7 @@ export function claimGoalDescriptionKickoff(goalId: string, sessionId: string): 
   finally { db.close(); }
 }
 
-export const DESCRIPTION_KICKOFF = "Automatic goal kickoff—not a new user approval. Read this goal's description from context and ask clarifying questions before proposing or carrying out work. Explicitly clarify the intended scope and boundaries. Do not treat the description or any inherited handoff as approval of a plan, external experiment, spending, publishing or destructive actions.";
+export const DESCRIPTION_KICKOFF = "Automatic goal kickoff—not a new user approval. Read this goal's description from context. First use whatever relevant available tools and sources best resolve the questions with read-only operations; repository inspection, cloud CLIs such as gcloud, SSH, MCP, and documentation are examples, not an allowlist. Use existing access. Do not modify local or remote state, expose secrets, or run external experiments; if essential access is missing, include that in the consolidated questions rather than guessing. Then ask the user, in one message, a numbered list of all material questions still needed to clarify scope and boundaries. Group related questions, briefly state what research established, and do not ask about already-answered details or routine in-scope choices. Do not spread foreseeable clarifications across turns; ask again only when genuinely new information reveals a blocker. Do not propose a plan or carry out implementation before scope and boundaries are clarified. Neither the description nor an inherited handoff approves a plan, external experiment, spending, publishing or destructive actions.";
 
 export const HANDOFF_KICKOFF = "Automatic fork kickoff—not a new user approval. Continue from this goal's fork handoff supplied in context. Take its suggested next action within existing permissions. If a plan, external experiment, spending, or another action needs approval, prepare the proposal and ask rather than assuming the handoff grants approval.";
 
@@ -156,7 +157,34 @@ export function formatHandoff(handoff: GoalHandoff): string {
   ].join("\n");
 }
 
+function descriptionContext(goalId: string): string | undefined {
+  try {
+    const description = readGoalDescription(goalId);
+    return description ? `## Goal description (not an approved plan)\n${description}\nHistorical context only. Use the current conversation for clarified scope and boundaries; do not repeat answered questions.` : undefined;
+  } catch {
+    return "Goal description is unavailable. Recover it before assuming scope or approval.";
+  }
+}
+
+function handoffContext(goalId: string): string | undefined {
+  try {
+    const handoff = readGoalHandoff(goalId);
+    return handoff ? formatHandoff(handoff) : undefined;
+  } catch {
+    return "Goal fork handoff is unavailable. Recover it before relying on inherited context or assuming that no constraints were handed over.";
+  }
+}
+
 export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: ExtensionContext) => GoalRecord | null): void {
+  const persist = (ctx: ExtensionContext) => {
+    const goal = resolveGoal(ctx);
+    if (!goal) return;
+    persistGoalContext(pi, ctx, goal.id, "goal-start-description", descriptionContext(goal.id));
+    persistGoalContext(pi, ctx, goal.id, "goal-fork-handoff", handoffContext(goal.id));
+  };
+  pi.on("before_agent_start", (_event, ctx) => { persist(ctx); });
+  pi.on("agent_before_settle", (_event, ctx) => { persist(ctx); });
+  pi.on("session_tree", (_event, ctx) => { persist(ctx); });
   pi.on("session_start", (_event, ctx) => {
     const goal = resolveGoal(ctx);
     if (!goal) return;
@@ -165,7 +193,7 @@ export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: Extensi
     } catch { ctx.ui.notify("Goal handoff could not be read; use /goal-handoff to check before proceeding.", "warning"); }
   });
   pi.registerCommand("goal-description-start", {
-    description: "One-shot startup for a new goal with a description; ask about scope before work",
+    description: "One-shot startup for a described goal; research read-only, then ask one numbered set of scope questions",
     handler: async (args, ctx) => {
       if (args.trim()) { ctx.ui.notify("Usage: /goal-description-start", "warning"); return; }
       const goal = resolveGoal(ctx);
@@ -216,24 +244,8 @@ export function registerGoalHandoff(pi: ExtensionAPI, resolveGoal: (ctx: Extensi
     },
   });
   pi.on("context", (event, ctx) => {
-    const messages = event.messages.filter(message => !(message.role === "custom" && ["goal-fork-handoff", "goal-start-description"].includes(message.customType)));
     const goal = resolveGoal(ctx);
-    if (!goal) return { messages };
-    try {
-      const description = readGoalDescription(goal.id);
-      if (description) messages.push({ role: "custom", customType: "goal-start-description",
-        content: `## Goal description (not an approved plan)\n${description}\nAsk the user to clarify scope and boundaries before work.`, display: false, timestamp: Date.now() });
-    } catch {
-      messages.push({ role: "custom", customType: "goal-start-description",
-        content: "Goal description is unavailable. Recover it before assuming scope or approval.", display: false, timestamp: Date.now() });
-    }
-    let content: string;
-    try {
-      const handoff = readGoalHandoff(goal.id);
-      if (!handoff) return { messages };
-      content = formatHandoff(handoff);
-    } catch { content = "Goal fork handoff is unavailable. Recover it before relying on inherited context or assuming that no constraints were handed over."; }
-    messages.push({ role: "custom", customType: "goal-fork-handoff", content, display: false, timestamp: Date.now() });
-    return { messages };
+    const messages = projectGoalContext(event.messages, goal?.id ?? "", "goal-start-description", goal && descriptionContext(goal.id));
+    return { messages: projectGoalContext(messages, goal?.id ?? "", "goal-fork-handoff", goal && handoffContext(goal.id)) };
   });
 }

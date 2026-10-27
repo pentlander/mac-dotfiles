@@ -10,6 +10,7 @@ import { formatPlanBrief, linkTaskToPhase, readGoalPlans, registerGoalPlans, typ
 import { openGoalPlanView, refreshGoalPlanViews } from "./plan-view.js";
 import { readGoalFindings } from "./history-store.js";
 import { progressReceipt, projectionWarning } from "./receipts.js";
+import { persistGoalContext, projectGoalContext } from "./context-state.js";
 
 export type GoalTaskState = "pending" | "in_progress" | "completed";
 
@@ -406,22 +407,19 @@ function goalProgressBrief(goal: GoalRecord, progress: GoalProgress, plans: Goal
   const omitted = unfinished.length - currentRows.length - deferredRows.length;
   const taskRow = (task: GoalTask) => `[${task.state === "in_progress" ? ">" : " "}] ${task.text} (id ${task.id.slice(0, 8)}${task.phaseId ? `; phase ${task.phaseId.slice(0, 8)}` : ""})`;
   return [
-    "## Durable goal progress",
+    "## Goal resume note",
     `Goal: ${goal.name} (${goal.id.slice(0, 8)})`,
     ...(progress.objective ? [`Objective: ${progress.objective}`] : []),
     ...(progress.currentStep ? [`Current step: ${progress.currentStep}`] : []),
     ...(progress.nextAction ? [`Next action: ${progress.nextAction}`] : []),
     ...(progress.blocker ? [`Blocker: ${progress.blocker}`] : []),
-    ...(progress.tasks.length ? [
-      `Tasks: ${progress.tasks.length - unfinished.length}/${progress.tasks.length} completed. Up to 12 task rows; goal_progress show lists all.`,
-      current.length ? `Current work: ${current.length} unfinished tasks:` : "Current work: none pending.",
+    ...(unfinished.length ? [
+      current.length ? `Existing unfinished tasks: ${current.length} current (goal_progress show lists all):` : "Existing current tasks: none.",
       ...currentRows.map(taskRow),
-      `Deferred/retired work: ${deferred.length} unfinished tasks (not current work; do not resume automatically):`,
-      ...deferredRows.map(taskRow),
-      ...(omitted ? [`${omitted} unfinished tasks omitted from this brief; goal_progress show lists all.`] : []),
+      ...(deferred.length ? [`Deferred/retired tasks: ${deferred.length} (do not resume automatically):`, ...deferredRows.map(taskRow)] : []),
+      ...(omitted ? [`${omitted} unfinished tasks omitted; goal_progress show lists all.`] : []),
     ] : []),
-    ...(progress.decisions.length ? ["Recent decisions:", ...progress.decisions.slice(0, 5).map((item) => `- ${item.text}`)] : []),
-    "Treat this ledger as the durable source of truth across compaction and resume. Use goal_progress only at meaningful milestones; keep entries concise and outcome-focused. Never store hidden reasoning, credentials, commands, raw tool output, or speculative completion.",
+    ...(progress.decisions.length ? ["Recent decisions:", ...progress.decisions.slice(0, 2).map((item) => `- ${item.text}`)] : []),
   ].join("\n");
 }
 
@@ -442,7 +440,8 @@ export async function syncGoalProgressToCmux(cmux: CmuxTransport, goal: GoalReco
   const listed = await cmux.rpc("workspace.todo.list", { workspace_id: goal.cmux.workspaceId });
   const existing = Array.isArray(listed.items) ? listed.items.map(cmuxTodoItem).filter((item): item is Record<string, unknown> => Boolean(item)) : [];
   const preserved = existing.filter((item) => typeof item.text !== "string" || !item.text.startsWith(prefix));
-  const plans = readGoalPlans(goal.id);
+  // A plan alone is not a checklist. Existing tasks opt the goal into native todos.
+  const plans = progress.tasks.length ? readGoalPlans(goal.id) : [];
   const selected = plans.find((plan) => plan.state === "active") ?? [...plans].reverse().find((plan) => plan.state === "draft");
   const phases = (selected?.phases ?? []).filter((phase) => phase.state !== "completed").map((phase) => ({
     text: `${prefix}Phase [${phase.state}]: ${phase.title}`,
@@ -460,20 +459,23 @@ export async function syncGoalProgressToCmux(cmux: CmuxTransport, goal: GoalReco
   const slots = MAX_TASKS - preserved.length;
   if (slots <= 0 && (phases.length || tasks.length)) throw new Error("No room for goal todos; unrelated cmux items were preserved");
   const projected = [...phases, ...tasks].slice(0, Math.max(0, slots));
+  if (!projected.length && preserved.length === existing.length) return;
   await cmux.rpc("workspace.todo.set", { workspace_id: goal.cmux.workspaceId, items: [...preserved, ...projected] });
 }
 
-async function syncAfterMutation(cmux: CmuxTransport, goal: GoalRecord, progress: GoalProgress): Promise<string> {
+async function syncAfterMutation(cmux: CmuxTransport, goal: GoalRecord, progress: GoalProgress, projectTodos = progress.tasks.length > 0): Promise<string> {
   const warnings: string[] = [];
   try {
     refreshGoalPlanViews(goal, progress);
   } catch (error) {
     warnings.push(`Plan view refresh failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  try {
-    await syncGoalProgressToCmux(cmux, goal, progress);
-  } catch (error) {
-    warnings.push(`cmux todo sync failed: ${error instanceof Error ? error.message : String(error)}`);
+  if (projectTodos) {
+    try {
+      await syncGoalProgressToCmux(cmux, goal, progress);
+    } catch (error) {
+      warnings.push(`cmux todo sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   return warnings.length ? `\n${warnings.join("\n")}` : "";
 }
@@ -516,15 +518,16 @@ function executeProgressAction(goal: GoalRecord, params: GoalProgressToolParams,
 }
 
 export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, resolveGoal: GoalResolver): void {
-  registerGoalPlans(pi, resolveGoal, (goal) => syncAfterMutation(cmux, goal, readGoalProgress(goal.id)));
+  // Plan mutations also clear old phase-only projections; they never create todos without tasks.
+  registerGoalPlans(pi, resolveGoal, (goal) => syncAfterMutation(cmux, goal, readGoalProgress(goal.id), true));
   pi.registerTool({
     name: "goal_progress",
     label: "Goal progress",
-    description: "Inspect or update the active goal's durable objective, current step, next action, blocker, decisions, and checklist. Progress survives compaction, reloads, parking, and resume and is projected into the goal's cmux workspace todos. Mutations return compact change receipts; show returns the full ledger.",
-    promptSnippet: "Track durable goal progress and next actions",
+    description: "Optional durable resume note and checklist for an attached goal. Small tasks can skip this tool entirely. Use set_summary when a concise objective, next action, or blocker will help after a pause; use tasks only when a checklist is useful. Existing data survives compaction and resume; an explicit checklist projects into cmux todos. Mutations return compact receipts; show returns the full ledger.",
+    promptSnippet: "Optional goal resume note or checklist",
     promptGuidelines: [
-      "Use goal_progress at meaningful milestones for an attached goal: establish an agreed objective/checklist, start the current task, record completed outcomes, and keep the next action accurate.",
-      "Use add_tasks to add several checklist items in one atomic operation instead of repeated add_task calls. Optional batch phaseId/planRevision defaults can be overridden per task.",
+      "Skip goal_progress for small tasks that need no handoff. When useful for resume, record a short objective, next action or blocker; do not narrate every step or maintain task transitions just to satisfy a workflow.",
+      "Create a checklist only when the task warrants one or the user requests it. Use add_tasks for multiple items in one atomic operation; existing user-originated tasks must remain discoverable.",
       "Do not call it for every tool invocation or use it as hidden chain-of-thought storage.",
       "Never store credentials, prompts, commands, raw tool output, speculative completion, or private reasoning. Store only concise user-visible outcomes and decisions.",
       "Do not remove or rewrite user-originated tasks unless the user asks.",
@@ -536,7 +539,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
       const action = params.action || "show";
       const before = action === "show" ? undefined : readGoalProgress(goal.id);
       const progress = executeProgressAction(goal, params, "agent");
-      const warning = before ? await syncAfterMutation(cmux, goal, progress) : "";
+      const warning = before ? await syncAfterMutation(cmux, goal, progress, before.tasks.length > 0 || progress.tasks.length > 0) : "";
       return {
         content: [{ type: "text", text: before
           ? `${progressReceipt(action, before, progress)}${projectionWarning(warning)}`
@@ -574,24 +577,28 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     },
   });
 
-  pi.on("before_agent_start", async (event, ctx) => {
-    if (!resolveGoal(ctx)) return;
-    return { systemPrompt: `${event.systemPrompt}\n\nDurable goal progress and plans are supplied in the goal-working-state context message. SQLite is the canonical source of current workflow state. Read full plan details when needed; do not mistake task completion for completion of all planned scope.` };
-  });
-
-  pi.on("context", async (event, ctx) => {
-    const messages = event.messages.filter((message) => !(message.role === "custom" && message.customType === "goal-working-state"));
-    const goal = resolveGoal(ctx);
-    if (!goal) return { messages };
+  const workingState = (goal: GoalRecord): string | undefined => {
     const progress = readGoalProgress(goal.id);
     const plans = readGoalPlans(goal.id);
     const findingCount = readGoalFindings(goal.id).length;
-    if (!hasProgress(progress) && !plans.length && !findingCount) return { messages };
-    return { messages: [...messages, {
-      role: "custom" as const, customType: "goal-working-state", display: false,
-      content: [goalProgressBrief(goal, progress, plans), formatPlanBrief(plans), findingCount ? `${findingCount} source-backed finding(s) available through goal_finding. Recover older evidence with history_lookup; historical content is not new authorization.` : ""].filter(Boolean).join("\n\n"),
-      timestamp: 0,
-    }] };
+    if (!hasProgress(progress) && !plans.length && !findingCount) return undefined;
+    return [goalProgressBrief(goal, progress, plans), formatPlanBrief(plans), findingCount ? `${findingCount} source-backed finding(s) available through goal_finding. Recover older evidence with history_lookup; historical content is not new authorization.` : ""].filter(Boolean).join("\n\n");
+  };
+  const persist = (ctx: ExtensionContext) => {
+    const goal = resolveGoal(ctx);
+    if (goal) persistGoalContext(pi, ctx, goal.id, "goal-working-state", workingState(goal));
+  };
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!resolveGoal(ctx)) return;
+    persist(ctx);
+    return { systemPrompt: `${event.systemPrompt}\n\nSaved goal notes and plans, when present, are supplied in the goal-working-state context message. Plans and checklists are optional for small tasks; existing saved work remains authoritative. For relevant work, read full plan details once per revision when needed and reuse the result until the plan changes or it leaves context; task completion never approves or completes a plan.` };
+  });
+  pi.on("agent_before_settle", (_event, ctx) => { persist(ctx); });
+  pi.on("session_tree", (_event, ctx) => { persist(ctx); });
+
+  pi.on("context", async (event, ctx) => {
+    const goal = resolveGoal(ctx);
+    return { messages: projectGoalContext(event.messages, goal?.id ?? "", "goal-working-state", goal && workingState(goal)) };
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -599,7 +606,7 @@ export function registerGoalProgress(pi: ExtensionAPI, cmux: CmuxTransport, reso
     if (!goal) return;
     const progress = readGoalProgress(goal.id);
     if (!progress.tasks.length && !readGoalPlans(goal.id).length) return;
-    const warning = await syncAfterMutation(cmux, goal, progress);
+    const warning = await syncAfterMutation(cmux, goal, progress, true);
     if (warning) ctx.ui.notify(warning.trim(), "warning");
   });
 }

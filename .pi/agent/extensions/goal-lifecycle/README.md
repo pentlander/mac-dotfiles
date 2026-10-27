@@ -6,10 +6,14 @@ This extension maps one independent goal to one native cmux workspace, one jj wo
 
 - `/goal [name] [--repo path]` — inspect, attach, reactivate, or rename the current goal.
 - `/goals` — list all registered goals. `*` marks the current cmux workspace.
-- `/goal-park` — wait for Pi to settle, confirm process termination, save the session and goal, then close this cmux workspace. Files, jj workspace, plans, and Pi history remain.
-- `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector.
-- `/goal-done` — confirm completion and clear the goal's native status, then optionally save and close its cmux workspace with a separate confirmation.
+- `/goal-park` — wait for Pi to settle, confirm process termination, save the session and goal, then force-close this cmux workspace (including running processes). Files, jj workspace, plans, and Pi history remain.
+- `/goal-resume [name-or-id] [--recover]` — select an open goal or confirm recreation in a **separate** 2:1 Pi/Fish cmux workspace, using its existing jj workspace and exact saved Pi session. The caller stays open. Without an argument it opens a selector ordered by status (active, parked, done, then other states), newest first within each status.
+- `/goal-done` — confirm completion and clear the goal's native status, then optionally save and force-close its cmux workspace (including running processes) with a separate confirmation.
 - `/goal-delete [name-or-id]` — permanently remove a completed forked goal after its cmux workspace is closed. Without an argument it opens a selector.
+- `/goal-archive [name-or-id]` — after closing the goal's cmux workspace, remove its managed jj workspace but keep the saved Pi session, SQLite record, plans and progress for read-only history. Any goal status can be archived; an incomplete archive can be retried.
+- `/goal-archives [name-or-id]` — list archived goals or inspect one goal's saved session path, original status, and recorded jj identifiers without recreating its workspace.
+- `goal_archive_candidates` — agent-callable, read-only inventory of unarchived goals with stable IDs; the inventory does not establish that a checkout is safe to remove.
+- `goal_archive` — agent-callable archive of 1–20 explicitly selected goals, preflighted together and listed in one interactive confirmation. Stops on the first incomplete archive and reports archived, failed, and skipped goals separately. It never chooses candidates or deletes bookmarks automatically.
 - `/goal-new [name] [--repo <path>] [--description 'text']` — choose a recent jj repository or enter a path (unless `--repo` is supplied), then create an independent goal from its current change parents without requiring an attached source goal. Confirm the new jj workspace and focused 2/3 Pi + 1/3 Fish cmux workspace.
 - `/goal-fork [name] [--independent|--stacked] [--description 'text']` — confirm ancestry and workspace creation, create an isolated jj workspace, then launch a focused cmux workspace with a 2/3 Pi and 1/3 Fish split.
 
@@ -18,7 +22,7 @@ Both slash commands prompt for an optional description when `--description` is o
 - `/goal-plan` — open a read-only Markdown view of the goal's plans and progress in a native cmux pane.
 - `/goal-plan <plan-id>` — open a Markdown view of one plan, its phases, acceptance criteria, and progress.
 - `/goal-plan open [plan-id]` — alias for opening the Markdown view (no longer opens todos).
-- `/goal-plan todos` — project a compact phase/task view into cmux and open its native todo pane.
+- `/goal-plan todos` — open cmux's native todo pane; project goal-owned phases/tasks only if a checklist exists.
 
 `--independent` creates the new working-copy commit on the current change's parent(s). `--stacked` creates it on the current change. If omitted for `/goal-fork`, Pi asks which ancestry to use before the final creation confirmation. `/goal-new` always starts independently from the supplied repository workspace's confirmed current change; the caller stays open. Quote paths or descriptions containing spaces.
 
@@ -112,9 +116,9 @@ history. Reload Pi to make the new tool definitions available.
 
 ## Agent-initiated goal fork
 
-The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`. Both the tool and command accept an optional description; a description starts one first turn asking clarifying questions about scope and boundaries, before doing work. A handoff may also be provided with the tool; it remains historical context, not approval. If both are supplied, the description's question-first kickoff takes precedence.
+The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`. Both the tool and command accept an optional description; the child first uses whatever relevant available tools support read-only research, then asks remaining material scope and boundary questions together in one numbered list before implementation. Repository inspection, cloud CLIs, SSH, MCP, and documentation are examples, not an allowlist. Research must not modify local or remote state, expose secrets, or run external experiments. It avoids re-asking answered questions; genuinely new blockers may still require follow-up. A handoff may also be provided with the tool; it remains historical context, not approval. If both are supplied, the description's kickoff takes precedence.
 
-`/goal-new` works without a source goal: omit `--repo` to select from up to 10 distinct recently updated repositories recorded by goals (or enter another path), or supply `--repo` pointing to a jj workspace to skip the picker. If no repositories are recorded, it asks directly for a path. Optionally give a name (otherwise it prompts) and `--description`. Creation pins the confirmed repository commit before adding the new workspace. Without a description, the new session starts idle. Failed or uncertain creation returns the intended workspace and ID for inspection; do not retry blindly. Descriptions are bounded to 4000 UTF-8 bytes and saved locally before cmux launch, never placed in argv or environment variables. Their startup command claims an at-most-once kickoff in SQLite; reload/resume cannot replay it. The first turn asks for clarification rather than assuming scope or plan approval.
+`/goal-new` works without a source goal: omit `--repo` to select from up to 10 distinct recently updated repositories recorded by goals (or enter another path), or supply `--repo` pointing to a jj workspace to skip the picker. If no repositories are recorded, it asks directly for a path. Optionally give a name (otherwise it prompts) and `--description`. Creation pins the confirmed repository commit before adding the new workspace. Without a description, the new session starts idle. Failed or uncertain creation returns the intended workspace and ID for inspection; do not retry blindly. Descriptions are bounded to 4000 UTF-8 bytes and saved locally before cmux launch, never placed in argv or environment variables. Their startup command claims an at-most-once kickoff in SQLite; reload/resume cannot replay it. The first turn researches relevant available sources read-only, then asks one consolidated set of necessary clarifications rather than assuming scope or plan approval. The persisted description is historical context on later turns, not a repeated request to ask the same questions.
 
 The `goal_fork` tool runs the same confirmed workflow as `/goal-fork`:
 
@@ -204,11 +208,15 @@ There is no automatic retry or claim reset. Busy or unbound sessions do not clai
 or start a turn. Once a cmux launch has been sent, a child may already be running
 even if its acknowledgement is lost; do not blindly repeat the fork.
 
-`/goal-handoff` shows the snapshot. Each model context gets at most one bounded,
-non-persisted handoff projection, restored from SQLite after reload/compaction.
-It is explicitly historical: current user instructions and plans/progress take
-precedence. References are unverified hints, not automatic history links or expanded
-recovery scope. No handoff means no added context. Read failures are explicit.
+`/goal-handoff` shows the snapshot. The saved handoff and description are projected
+as hidden session messages once, ahead of ordinary turns, rather than appended to
+each model request. The SQLite records remain authoritative; a changed or lost
+snapshot is refreshed after compaction, branch navigation, or on the next run.
+The context hook can temporarily show a fresh version mid-run without mutating the
+streaming session. Old snapshots are hidden from model context. The handoff is
+explicitly historical: current user instructions and plans/progress take precedence.
+References are unverified hints, not automatic history links or expanded recovery
+scope. No handoff means no added context. Read failures are explicit.
 
 Schemas 7 and 8 add `goal_handoffs` and `goal_handoff_kickoffs`. Description and kickoff sidecar tables use no global migration number: deployed workflow databases already use versions 9–14 for other features. Consumers recheck
 both migrations so a cached pre-reload `.mjs` initializer cannot omit them. Tests
@@ -230,23 +238,36 @@ completion or automatically retry; inspect the workspace and rerun `/goal-done`
 if needed. Non-interactive runs cannot confirm completion or closure. Regression
 tests mock cmux; no live workspace closure is needed to test this flow.
 
+`/goal-delete` checks the completed fork's on-disk jj change before deletion
+and again after confirmation. Both checks disable jj's optional automatic stale
+recovery. A stale goal checkout fails closed with a specific warning; `jj
+workspace update-stale` can overwrite unsnapshotted files, so recovery must be
+inspected separately. It never uses `--ignore-working-copy` for the target
+cleanliness check. Listing and forgetting the workspace from the source repo
+*do* use that flag, since they only change workspace metadata and must not
+snapshot an unrelated, possibly stale checkout. A refused or failed check
+retains the goal record and directory. Tests use disposable jj repositories;
+no existing goal is deleted by the tests.
+
+Archived goals remain visible in `/goals` but cannot be resumed or started as a goal Pi session. Only closed, stopped, managed fork workspaces with matching jj repository/workspace identity, an empty jj working-copy change, a full (non-sparse) checkout, no separate `.git` metadata or extra ignored/untracked files, and no retained Pi sessions inside the checkout qualify. Unresolved goal creation or resume is refused. A single confirmation lists every requested goal and removal path. The archive guard is recorded before workspace removal. jj workspace registration is verified and forgotten while its original checkout still exists; the directory is then renamed into an identity-pinned managed quarantine before recursive deletion. If removal fails, the goal stays `archiving` and a retry can finish a partially removed quarantine without trusting a replacement checkout. A failed forget leaves the original checkout intact for retry; an uncertain gap after a successful forget but before rename requires manual inspection. Chat files and SQLite plans/history remain. Archive attempts to abandon only the pinned unbookmarked empty working-copy tip using an atomic guarded revset; it never moves or deletes bookmarks, rewrites descendants, or abandons nonempty ancestors. If the tip cannot safely be abandoned, archive still completes and warns, so that change may remain in `jj log`. Recorded jj IDs are references, not a guarantee that unreachable commits remain recoverable. There are no age-based suggestions or batch deletion; the existing `/goal-delete` remains a separate, confirmed operation.
+
 ## Parking and resuming
 
 Closing is termination, not suspension. Parking always asks for confirmation: the supervisor can report its running-job count, but cannot rule out Pi `!` commands or jobs in sibling terminals. Cancel leaves the goal and processes unchanged. The command refuses ephemeral/missing session files and busy or changed sessions. A non-model checkpoint preserves the active session branch; the file is validated and flushed, then SQLite records the parked state **before** the close RPC. A failed/uncertain close leaves that saved state recoverable; it does not claim the workspace disappeared.
 
 Resume checks all cmux windows before launching. An existing target is selected, not replaced or duplicated. Otherwise it validates the saved session header and jj workspace, asks for creation confirmation, and creates Pi/Fish panes atomically. It never switches the caller's Pi session, closes its panes, creates a jj workspace, or deletes anything. Other goals becoming logically parked through the single-active invariant does **not** close them.
 
-SQLite tracks live Pi process ownership through reload and shutdown. Recreation waits for the recorded process to actually exit; PID reuse or uncertain liveness fails closed. Startup rejects a second owner before allowing tools, and binds the new workspace before projecting its plans/todos. Legacy goals without a saved file path can resolve their exact session ID in the recorded cwd's default Pi session directory; custom locations must first be recorded by reopening that session and reloading.
+SQLite tracks live Pi process ownership through reload and shutdown. Recreation waits for the recorded process to actually exit; PID reuse or uncertain liveness fails closed. Startup rejects a second owner of the same goal session before allowing tools, and binds the new workspace before projecting its plans/todos. A saved session match takes precedence over inherited cmux/goal selectors; an unrelated one-shot Pi in the same cmux workspace does not attach to the goal, even if it inherits `PI_GOAL_ID`. A pre-created goal without a saved session still needs its explicit launch ID to bind its first session. Legacy goals without a saved file path can resolve their exact session ID in the recorded cwd's default Pi session directory; custom locations must first be recorded by reopening that session and reloading.
 
-Concurrent resumes use a transactional claim and cmux's durable `operation_id` (`workspace.task_create.v1` is required). A transport failure retains the same operation ID for retry, rather than guessing whether creation occurred. Only an explicit native `already_completed` result allows a fresh attempt with confirmed `--recover`; it cannot bypass a live owner or an in-flight request. A slow or failed Pi startup may leave an open terminal to inspect rather than automatically starting another Pi.
+Concurrent resumes use a transactional claim and cmux's durable `operation_id` (`workspace.task_create.v1` is required). Recreated Pi panes use the calling Pi process's Node executable and CLI entry rather than the terminal's ambient `pi`/`node` PATH, which may select an incompatible runtime. A transport failure retains the same operation ID for retry, rather than guessing whether creation occurred. Only an explicit native `already_completed` result allows a fresh attempt with confirmed `--recover`; it cannot bypass a live owner or an in-flight request. A slow or failed Pi startup may leave an open terminal to inspect rather than automatically starting another Pi.
 
 Regression tests mock cmux closure/recreation and cover ordering, cancellation, failures, ownership, startup races, session preservation, and caller preservation. No live workspace close/recreation was performed during implementation. Reload Pi to install the new command handlers; the current workspace is not closed by reload.
 
 ## Durable progress
 
-The `goal_progress` agent tool maintains a bounded progress ledger for the attached goal. It can update the summary, add decisions, and add, start, complete, reopen, or remove checklist items. Pi is instructed to update it only at meaningful milestones, never after every tool call and never with hidden reasoning, credentials, commands, prompts, or raw output.
+Plans and todos are optional. A small goal may finish without either tool or any progress mutation. When a pause or resume would benefit from a handoff, `goal_progress set_summary` can save a short objective, next action, or blocker; do not keep a step-by-step journal. Create a checklist only when the task warrants one or the user asks. Existing goal records remain readable, and user-originated tasks are never silently removed or rewritten. Never store hidden reasoning, credentials, commands, prompts, or raw output.
 
-Use `add_tasks` to add a checklist in one call:
+When a checklist is useful, use `add_tasks` to add it in one call:
 
 ```json
 {
@@ -259,15 +280,15 @@ The batch accepts 1–50 tasks in input order, subject to the existing 50-task t
 
 Mutations return compact **change receipts**, not the entire ledger: full stable IDs for added/updated/removed tasks, changed summary values (including implicit current/next changes), decisions, links, task counts, and projection warnings. Batch receipts scale with the changed batch. Renumbering after removal is explicit; prefer stable IDs for later calls. `show` still returns the full ledger. A receipt saying the database committed is not a failed mutation merely because cmux refresh failed; never repeat the mutation to retry that projection.
 
-The `context` hook supplies a fresh, non-persisted `goal-working-state` message before each model call, including after mid-run compaction. It contains a bounded progress brief and plan outline, rather than repeatedly appending state to session history. Completed tasks become counts in the brief; `goal_progress show` still returns the entire checklist. The brief separates current unfinished work from deferred/retired work using the same plan/phase status policy as automatic suggestions. It shares a twelve-task-row limit across both groups, prioritizes current work (in-progress first), and always reports both group counts and any omitted rows. Deferred tasks remain visible when space permits and recoverable through `show`; they are not instructions to resume. This display grouping does not change task records, approval rules, or manually set summary fields. Starting or completing a task keeps `current step` and `next action` aligned automatically.
+The saved `goal-working-state` brief is persisted as a hidden session message on the first run and only refreshed when its SQLite-backed contents change or compaction/branch navigation loses it. The `context` hook preserves the current version in its original position rather than replaying it at the end of every request; mid-run changes are projected temporarily and persisted at the settling boundary. It shows a short resume note and any relevant plan outline. Read full plan details only when needed, once per revision while the result remains in context; re-read after a revision change or compaction, not repeatedly for an unchanged plan. Completed-only plans remain listed without urging a full read. Existing unfinished tasks remain visible in a bounded current/deferred listing (up to twelve rows, with omission counts); completed tasks and full history remain available through `goal_progress show`. Deferred work is not an instruction to resume. No missing plan or checklist should be invented just to populate the brief. Explicit checklist updates retain their existing automatic current/next-action behavior.
 
 Automatic next-action selection skips tasks in deferred, superseded, or completed plans and in deferred or completed phases. This applies to adding, starting, completing, reopening, and removing tasks; skipped tasks remain unchanged and visible in the ledger. Selection retains the existing order: starting/completing/removing selects the first eligible pending task, adding considers the new batch, and reopening suggests only the reopened task when the next action is empty. No eligible candidate means no automatic next action. This is not an approval or dependency scheduler: draft plans and blocked phases retain their prior suggestion behavior, and explicit task/summary operations keep their existing guards. Plan-state changes do not retrospectively scrub summary text, which may have been set manually.
 
-The SQLite ledger is canonical. Phases and tasks are projected to cmux's native todo list with a goal ownership prefix; unrelated user todos are preserved. The view prioritizes unfinished phases and current/open tasks within cmux's 50-item limit. Trimming the projection never deletes SQLite tasks. Socket failures are reported and never cause a CLI fallback.
+The SQLite ledger remains canonical. A plan by itself does not opt into cmux todos: only a saved checklist projects its tasks and associated plan phases with a goal ownership prefix. No todo sync is needed for a note-only update. On startup or a plan mutation, any old phase-only goal projection is cleared while unrelated user todos are preserved. Removing the last checklist task also clears its owned projection; the database retains all other historical data. Projection stays within cmux's 50-item limit; failures warn without rolling back saved changes or falling back to a CLI.
 
 ## Durable plans
 
-`goal_plan` adds the missing goal → plan → phases → tasks layer. A plan stores its scope, approach, constraints, acceptance criteria, risks, optional design details, and stable ordered phases with dependencies. Simple goals can still use standalone tasks.
+`goal_plan` is optional for work that benefits from a durable approach, constraints, acceptance criteria, or multiple phases. Small tasks can skip both plans and checklists. Existing plans remain authoritative for their own scope; using a plan does not require creating tasks or cmux todos. A plan stores its scope, approach, optional constraints, acceptance criteria, risks, optional design details, and stable ordered phases with dependencies. Constraints record only confirmed, goal-relevant requirements or exclusions from the user or authoritative project instructions—not an exhaustive list of what the agent may or may not do. Leave them empty if none are known. Put inferred preferences, assumptions, and open questions in risks or details; they are not automatic blockers. Continue ordinary in-scope work, but ask before major scope expansions or unrelated tasks. Existing publishing, destructive-action, spending, and external-experiment gates remain separate.
 
 - Actions: `list`, `show`, `create`, `update`, `add_phase`, `update_phase`, `set_state`, `batch`, and `revisions`.
 - Plan states: `draft`, `active`, `deferred`, `completed`, `superseded`. At most one plan is active per goal, enforced by SQLite. Activating another requires explicitly deferring or superseding the current plan.
@@ -280,7 +301,7 @@ The SQLite ledger is canonical. Phases and tasks are projected to cmux's native 
 
 Plan mutations also return change receipts: plan ID/revision/state, changed fields and phases with full IDs, approval-source/approval-clearing notices, and the supplied reason. Changed content values are preserved in full, including permission changes wherever written. Creating or replacing an entire plan is intentionally larger; only unrelated existing content is omitted. `show` and retained revision reads remain full, and cmux still renders the full canonical plan. No saved history is rewritten and no execution is cached. Synthetic long-ledger tests reduced a routine progress response from 7,104 to 153 bytes and a phase update from 10,908 to 191 bytes; these are output-only fixture measurements, not whole-request savings.
 
-`/plan` remains optional exploration mode, but attached goals use `goal_plan` instead of a temporary Markdown authority. Agent-managed saving happens during normal conversation; no manual save or handoff command is required. Full plan text can be viewed as Markdown, but SQLite is the only editable runtime authority.
+`/plan` remains optional exploration mode. When an attached goal warrants a durable plan, use `goal_plan` instead of a temporary Markdown authority; small tasks need not create one. Agent-managed saving happens during normal conversation, with no manual save or handoff command. Full saved plans can be viewed as Markdown, but SQLite is their only editable runtime authority.
 
 ### Atomic plan batches
 

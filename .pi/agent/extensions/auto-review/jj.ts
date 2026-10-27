@@ -19,11 +19,10 @@ export function hasTitleAndBody(description: string): boolean {
   return /^[^\r\n]+\r?\n\s*\r?\n\s*\S[\s\S]*$/.test(description.trim());
 }
 export const identities = (changes: Snapshot): Record<string, string> => Object.fromEntries(changes.map(c => [c.id, c.commit]));
-export const changed = (changes: Snapshot, baseline: Record<string, string>): Snapshot => changes.filter(c => baseline[c.id] !== c.commit);
 
-export async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, signal?: AbortSignal, allMutable = false): Promise<Snapshot> {
+export async function snapshot(pi: ExtensionAPI, ctx: ExtensionContext, signal?: AbortSignal): Promise<Snapshot> {
   if (!hasJj(ctx.cwd)) return [];
-  const result = await pi.exec("jj", ["log", "--no-graph", "--limit", "513", "-r", allMutable ? "mutable()" : "mutable() & ancestors(@)",
+  const result = await pi.exec("jj", ["log", "--no-graph", "--limit", "513", "-r", "mutable() & ancestors(@)",
     "-T", 'json(self) ++ "\\t" ++ empty ++ "\\n"'], { cwd: ctx.cwd, signal, timeout: 10000 });
   if (result.code !== 0 || result.killed || Buffer.byteLength(result.stdout) > 1024 * 1024) throw Error("Cannot inspect jj changes");
   const rows = result.stdout.trim().split("\n").filter(Boolean);
@@ -52,25 +51,6 @@ export function selectChanges(ids: string[], changes: Snapshot, allowEmpty = fal
   return selected;
 }
 
-export async function planOnlyChanges(pi: ExtensionAPI, ctx: ExtensionContext, changes: Snapshot, paths: string[], signal?: AbortSignal): Promise<Snapshot> {
-  if (!paths.length) return [];
-  if (paths.length > 32 || paths.some(path => !path.endsWith(".md") || path.startsWith("/")
-    || path.split("/").some(part => !part || part === "." || part === "..") || /[\\\\\p{Cc}]/u.test(path))) {
-    throw Error("Plan paths must be workspace-relative Markdown files without traversal");
-  }
-  const candidates = changes.filter(c => !c.empty);
-  if (candidates.length > 32) throw Error("Too many changed revisions for plan-file coverage");
-  const covered: Snapshot = [];
-  for (const change of candidates) {
-    const result = await pi.exec("jj", ["--ignore-working-copy", "diff", "-r", change.commit, "--name-only", "--color", "never"],
-      { cwd: ctx.cwd, signal, timeout: 10000 });
-    if (result.code !== 0 || result.killed || Buffer.byteLength(result.stdout) > 32 * 1024) throw Error("Cannot verify plan-only diff scope");
-    const files = result.stdout.trimEnd().split("\n").filter(Boolean);
-    if (files.length && files.every(path => paths.includes(path))) covered.push(change);
-  }
-  return covered;
-}
-
 export async function describeChange(pi: ExtensionAPI, ctx: ExtensionContext, change: Change, description: string, signal?: AbortSignal): Promise<void> {
   if (!hasTitleAndBody(description)) throw Error("A title and description body are required");
   const result = await pi.exec("jj", ["describe", "-r", change.id, "-m", description, "--color", "never"],
@@ -83,6 +63,6 @@ export async function changeEvidence(pi: ExtensionAPI, ctx: ExtensionContext, ch
     { cwd: ctx.cwd, signal, timeout: 10000 });
   if (result.code !== 0 || result.killed) throw Error("Cannot read pinned jj diff");
   // A partial diff must never be mistaken for a complete review.
-  if (Buffer.byteLength(result.stdout) > 160 * 1024) throw Error("Diff exceeds 160 KiB; split the change before automatic review");
+  if (Buffer.byteLength(result.stdout) > 160 * 1024) throw Error("Diff exceeds 160 KiB; split the change before explicit review");
   return `Change ID: ${change.id}\nPinned commit: ${change.commit}\nDescription:\n${change.description}\nDiff:\n${result.stdout}`;
 }

@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { migrateGoalHistory } from "./workflow-history-schema.mjs";
 import { migrateGoalHandoffs } from "./workflow-handoff-schema.mjs";
+import { ensureGoalArchiveSchema } from "./workflow-archive-schema.mjs";
 
 const GOAL_INVARIANTS_VERSION = 3;
 
@@ -368,6 +369,7 @@ export function openWorkflowDatabase() {
   enforceGoalInvariants(db);
   migrateGoalPlans(db);
   migrateGoalLifecycle(db);
+  ensureGoalArchiveSchema(db);
   migrateGoalHistory(db);
   migrateGoalHandoffs(db);
   return db;

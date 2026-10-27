@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openWorkflowDatabase, workflowDatabasePath, workflowStateRoot } from "../../lib/workflow-store.mjs";
+import { ensureGoalArchiveSchema } from "../../lib/workflow-archive-schema.mjs";
 
 export type GoalStatus = "creating" | "active" | "parked" | "done" | "error";
 export type GoalAncestry = "existing" | "independent" | "stacked";
@@ -40,6 +41,9 @@ export interface GoalRecord {
     surfaceId?: string;
   };
   externalRuns: ExternalRunRef[];
+  archive?: { state: "archiving" | "archived"; originalStatus: GoalStatus; startedAt: string; archivedAt?: string;
+    tip?: { changeId: string; commitId: string };
+    removal?: { path: string; dev: number; ino: number } };
 }
 
 const GOAL_STATUSES = new Set<GoalStatus>(["creating", "active", "parked", "done", "error"]);
@@ -94,6 +98,12 @@ export function validateGoal(value: unknown): GoalRecord | null {
   const sessionFile = boundedString(pi.sessionFile, 4096);
   if (sessionFile && !path.isAbsolute(sessionFile)) return null;
   const surfaceId = boundedString(cmux.surfaceId, 128);
+  const archive = candidate.archive;
+  if (archive && (!["archiving", "archived"].includes(archive.state) || !GOAL_STATUSES.has(archive.originalStatus)
+    || !boundedString(archive.startedAt, 64) || (archive.archivedAt && !boundedString(archive.archivedAt, 64))
+    || (archive.tip && (!/^[k-z]{32}$/.test(archive.tip.changeId) || !/^[0-9a-f]{40}$/.test(archive.tip.commitId)))
+    || (archive.removal && (!path.isAbsolute(archive.removal.path) || !Number.isSafeInteger(archive.removal.dev)
+      || !Number.isSafeInteger(archive.removal.ino) || archive.removal.dev < 0 || archive.removal.ino < 0)))) return null;
   const externalRuns: ExternalRunRef[] = [];
   if (Array.isArray(candidate.externalRuns)) {
     for (const raw of candidate.externalRuns.slice(0, 50)) {
@@ -120,6 +130,7 @@ export function validateGoal(value: unknown): GoalRecord | null {
     pi: { ...(sessionId ? { sessionId } : {}), ...(sessionFile ? { sessionFile } : {}), ...(cwd ? { cwd } : {}) },
     cmux: { workspaceId, ...(surfaceId ? { surfaceId } : {}) },
     externalRuns,
+    ...(archive ? { archive } : {}),
   };
 }
 
@@ -134,6 +145,9 @@ function nullableStringColumn(row: GoalRow, key: string): string | undefined {
 }
 
 function goalFromRow(db: DatabaseSync, row: GoalRow): GoalRecord | null {
+  ensureGoalArchiveSchema(db);
+  const archive = db.prepare("SELECT state, original_status, started_at, archived_at, tip_change_id, tip_commit_id, removal_path, root_dev, root_ino FROM goal_archives WHERE goal_id = ?")
+    .get(stringColumn(row, "id")) as GoalRow | undefined;
   const runs = db.prepare(`
     SELECT provider, run_id, status, url
     FROM goal_external_runs
@@ -172,6 +186,14 @@ function goalFromRow(db: DatabaseSync, row: GoalRow): GoalRecord | null {
       status: stringColumn(run, "status"),
       ...(nullableStringColumn(run, "url") ? { url: nullableStringColumn(run, "url") } : {}),
     })),
+    ...(archive ? { archive: { state: stringColumn(archive, "state"), originalStatus: stringColumn(archive, "original_status"),
+      startedAt: stringColumn(archive, "started_at"), archivedAt: nullableStringColumn(archive, "archived_at"),
+      ...(nullableStringColumn(archive, "tip_change_id") && nullableStringColumn(archive, "tip_commit_id") ? {
+        tip: { changeId: stringColumn(archive, "tip_change_id"), commitId: stringColumn(archive, "tip_commit_id") },
+      } : {}),
+      ...(nullableStringColumn(archive, "removal_path") && archive.root_dev != null && archive.root_ino != null ? {
+        removal: { path: stringColumn(archive, "removal_path"), dev: Number(archive.root_dev), ino: Number(archive.root_ino) },
+      } : {}) } } : {}),
   });
 }
 
@@ -270,6 +292,22 @@ export function deleteDoneGoal(id: string): boolean {
   }
 }
 
+export function deleteArchivedDoneGoal(id: string, updatedAt: string, workspaceRoot: string): boolean {
+  const db = openWorkflowDatabase();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = db.prepare(`DELETE FROM goals WHERE id = ? AND status = 'done'
+      AND updated_at = ? AND jj_workspace_root = ?
+      AND EXISTS (SELECT 1 FROM goal_archives WHERE goal_id = goals.id AND state = 'archived')`)
+      .run(id, updatedAt, workspaceRoot);
+    db.exec("COMMIT");
+    return Number(result.changes) === 1;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  } finally { db.close(); }
+}
+
 export function updateGoal(id: string, update: (goal: GoalRecord) => GoalRecord): GoalRecord | null {
   const db = openWorkflowDatabase();
   db.exec("BEGIN IMMEDIATE");
@@ -303,18 +341,22 @@ export function findGoal(selector: string, goals = listGoals()): GoalRecord | nu
   return matches.length === 1 ? matches[0] : null;
 }
 
-export function goalForContext(goalId: string | undefined, workspaceId: string | undefined, sessionId: string | undefined): GoalRecord | null {
+export function goalForContext(goalId: string | undefined, workspaceId: string | undefined, sessionId: string | undefined,
+  includeArchived = false): GoalRecord | null {
   const db = openWorkflowDatabase();
   try {
-    const selectors: Array<[string, string | undefined]> = [
-      ["id", goalId],
-      ["cmux_workspace_id", workspaceId],
-      ["pi_session_id", sessionId],
-    ];
-    for (const [column, value] of selectors) {
+    if (sessionId) {
+      const row = db.prepare("SELECT * FROM goals WHERE pi_session_id = ?").get(sessionId) as GoalRow | undefined;
+      if (row) { const goal = goalFromRow(db, row); return goal?.archive && !includeArchived ? null : goal; }
+    }
+    for (const [column, value] of [["id", goalId], ["cmux_workspace_id", workspaceId]] as const) {
       if (!value) continue;
       const row = db.prepare(`SELECT * FROM goals WHERE ${column} = ?`).get(value) as GoalRow | undefined;
-      if (row) return goalFromRow(db, row);
+      if (!row) continue;
+      const goal = goalFromRow(db, row);
+      if (!goal || (goal.archive && !includeArchived)) return null;
+      if (goal.pi.sessionId) return goal.pi.sessionId === sessionId ? goal : null;
+      return goalId === goal.id ? goal : null;
     }
     return null;
   } finally {
@@ -331,9 +373,15 @@ export function goalWorkspacesRoot(): string {
 export function deriveWorkspaceDestination(repositoryRoot: string, slug: string, id: string): string {
   const repository = slugifyGoalName(path.basename(repositoryRoot));
   const base = path.join(goalWorkspacesRoot(), repository);
+  const reserved = new Set(listGoals().map((goal) => path.resolve(goal.jj.workspaceRoot)));
+  const occupied = (candidate: string) => fs.existsSync(candidate) || reserved.has(path.resolve(candidate));
   const preferred = path.join(base, slug);
-  if (!fs.existsSync(preferred)) return preferred;
-  return path.join(base, `${slug}-${id.slice(0, 8)}`);
+  if (!occupied(preferred)) return preferred;
+  const suffixed = path.join(base, `${slug}-${id.slice(0, 8)}`);
+  if (!occupied(suffixed)) return suffixed;
+  const unique = path.join(base, `${slug}-${id}`);
+  if (!occupied(unique)) return unique;
+  throw new Error("No unused goal workspace destination is available");
 }
 
 export { workflowDatabasePath, workflowStateRoot };

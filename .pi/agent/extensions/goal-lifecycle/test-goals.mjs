@@ -63,6 +63,7 @@ function fixture(options = {}) {
   const confirms = [];
   const confirmPrompts = [];
   const effects = [];
+  const persistedContext = [];
   const selections = [];
   const selectionPrompts = [];
   const inputs = [];
@@ -71,6 +72,10 @@ function fixture(options = {}) {
   const pi = {
     events: { emit(name, request) { if (name === "supervised-bash:query-running" && options.jobService !== false) request.reply(options.runningJobs ?? 0); } },
     appendEntry(type, data) { effects.push(type); fs.appendFileSync(sessionFile, JSON.stringify({ type: "custom", customType: type, data }) + "\n"); },
+    sendMessage(message, options) {
+      assert.equal(options.triggerTurn, false);
+      persistedContext.push({ role: "custom", ...message, timestamp: Date.now() });
+    },
     registerCommand(name, definition) { commands.set(name, definition); },
     registerTool(definition) { tools.set(definition.name, definition); },
     registerFlag() {}, registerShortcut() {}, getFlag() { return false; },
@@ -90,16 +95,29 @@ function fixture(options = {}) {
       if (overridden !== undefined) return overridden;
       if (command === "jj") {
         const requestedRoot = args[1];
-        const operation = args.slice(2);
+        const operation = args.slice(2).filter((arg, index, all) => arg !== "--ignore-working-copy" && arg !== "--config" && all[index - 1] !== "--config");
         if (operation[0] === "workspace" && operation[1] === "root") {
           return { code: 0, stdout: `${requestedRoot}\n`, stderr: "" };
         }
         if (operation[0] === "log") {
+          if (operation.includes('change_id ++ "\\n" ++ commit_id ++ "\\n"')) {
+            return { code: 0, stdout: `${"k".repeat(32)}\n${"a".repeat(40)}\n`, stderr: "" };
+          }
           const child = requestedRoot !== repository;
           return { code: 0, stdout: child ? "childchange1\nchildcommit1\n" : "sourcechange\nsourcecommit\n", stderr: "" };
         }
+        if (operation[0] === "sparse" && operation[1] === "list") {
+          return { code: 0, stdout: options.sparsePatterns ?? ".\n", stderr: "" };
+        }
         if (operation[0] === "workspace" && operation[1] === "list") {
-          if (operation.includes("-T")) return { code: 0, stdout: options.workspaceNames || "default\n", stderr: "" };
+          if (operation.includes("-T")) {
+            const names = options.workspaceNames || "default\n";
+            if (operation.some((part) => part.includes('if(root, root'))) {
+              return { code: 0, stdout: names.split("\n").filter(Boolean)
+                .map((name) => `${name}\t${options.workspaceRoots?.[name] ?? registry.listGoals().find((goal) => goal.jj.workspaceName === name)?.jj.workspaceRoot ?? (name === "default" ? repository : requestedRoot)}\n`).join(""), stderr: "" };
+            }
+            return { code: 0, stdout: names, stderr: "" };
+          }
           const child = requestedRoot !== repository;
           return { code: 0, stdout: child ? "child-workspace\tchildcommit1\n" : "default\tsourcecommit\n", stderr: "" };
         }
@@ -109,8 +127,14 @@ function fixture(options = {}) {
         if (operation[0] === "workspace" && operation[1] === "forget") {
           return { code: 0, stdout: "forgotten\n", stderr: "" };
         }
+        if (operation[0] === "workspace" && operation[1] === "update-stale") {
+          return { code: 0, stdout: "updated\n", stderr: "" };
+        }
         if (operation[0] === "diff") {
           return { code: 0, stdout: options.dirtyWorkspace ? "M changed.txt\n" : "", stderr: "" };
+        }
+        if (operation[0] === "file" && operation[1] === "list") {
+          return { code: 0, stdout: options.fileList ?? "", stderr: "" };
         }
       }
       return { code: 1, stdout: "", stderr: "unexpected command" };
@@ -168,6 +192,7 @@ function fixture(options = {}) {
         { id: "assistant-entry", type: "message", message: { role: "assistant", content: [] } },
       ],
       getEntries: () => [],
+      buildSessionContext: () => ({ messages: persistedContext }),
     },
     ui: {
       notify(message, level) { notifications.push({ message, level }); },
@@ -188,6 +213,7 @@ function fixture(options = {}) {
     cmuxCalls,
     cmux,
     effects,
+    persistedContext,
     sessionFile,
     confirmPrompts,
     notifications,
@@ -204,6 +230,12 @@ function fixture(options = {}) {
       }
     },
   };
+}
+
+function fakeManagedWorkspace(app, workspaceRoot) {
+  fs.mkdirSync(path.join(workspaceRoot, ".jj"), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, ".jj", "repo"),
+    path.relative(path.join(workspaceRoot, ".jj"), path.join(app.repository, ".jj", "repo")));
 }
 
 async function attach(app, name = "Pilot goal") {
@@ -234,7 +266,7 @@ test("park checkpoints and commits state before closing only its own workspace",
     progressHelpers.addGoalTask(goal.id, "Retain unfinished work", "agent");
     options.rpc = async (method, params) => {
       if (method === "workspace.close") {
-        assert.equal(params.workspace_id, goal.cmux.workspaceId);
+        assert.deepEqual(params, { workspace_id: goal.cmux.workspaceId, force: true });
         const saved = registry.readGoal(goal.id);
         assert.equal(saved.status, "parked");
         assert.equal(saved.pi.sessionFile, app.sessionFile);
@@ -294,7 +326,7 @@ test("goal-done separately confirms closure, saving completion and session befor
     progressHelpers.addGoalTask(goal.id, "Retained work", "agent");
     options.rpc = async (method, params) => {
       if (method !== "workspace.close") return;
-      assert.equal(params.workspace_id, goal.cmux.workspaceId);
+      assert.deepEqual(params, { workspace_id: goal.cmux.workspaceId, force: true });
       const saved = registry.readGoal(goal.id);
       assert.equal(saved.status, "done");
       assert.equal(saved.pi.sessionFile, app.sessionFile);
@@ -341,14 +373,13 @@ test("goal-done cancellation keeps the workspace open; declining or dismissing o
 });
 
 test("goal-done close failures preserve completion and release the lifecycle guard", async () => {
-  for (const failure of ["busy", "pending", "unsaved", "invalid-file", "identity", "surface", "close"]) {
+  for (const failure of ["busy", "pending", "unsaved", "invalid-file", "surface", "close"]) {
     const options = { busy: failure === "busy", pending: failure === "pending" };
     const app = fixture(options);
     try {
       const goal = await attach(app);
       if (failure === "unsaved") app.ctx.sessionManager.getSessionFile = () => undefined;
       if (failure === "invalid-file") fs.writeFileSync(app.sessionFile, JSON.stringify({ type: "session", id: "wrong-session" }) + "\n");
-      if (failure === "identity") app.ctx.sessionManager.getSessionId = () => "different-session";
       options.rpc = async method => {
         if (method === "workspace.close" && failure === "close") throw new Error("close acknowledgement lost");
         if (method === "surface.list" && failure === "surface") throw new Error("socket unavailable");
@@ -366,6 +397,19 @@ test("goal-done close failures preserve completion and release the lifecycle gua
       assert.equal(app.confirmPrompts.length, prompts + 1);
     } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
   }
+});
+
+test("goal-done cannot complete another session's goal in the same workspace", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    app.ctx.sessionManager.getSessionId = () => "different-session";
+    app.confirms.push(true, true);
+    await app.commands.get("goal-done").handler("", app.ctx);
+    assert.equal(registry.readGoal(goal.id).status, "active");
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.equal(app.cmuxCalls.some(call => call.method === "workspace.close"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
 test("goal-done still offers optional closure if clearing native status fails", async () => {
@@ -441,8 +485,10 @@ test("closed-goal resume preserves caller, saved session, jj files, progress, an
     assert.ok(creation, JSON.stringify(app.notifications));
     assert.equal(creation.params.layout.split, 2 / 3);
     const panes = creation.params.layout.children;
-    assert.match(panes[0].pane.surfaces[0].command, /exec pi --session /);
-    assert.ok(panes[0].pane.surfaces[0].command.includes("'\"'\"'"), "session path is shell quoted");
+    const piCommand = panes[0].pane.surfaces[0].command;
+    assert.ok(piCommand.includes(`exec '${process.execPath}' '${process.argv[1]}' --session `), "resume pins the current Pi interpreter and entry");
+    assert.doesNotMatch(piCommand, /exec pi --session /);
+    assert.ok(piCommand.includes("'\"'\"'"), "session path is shell quoted");
     assert.match(panes[1].pane.surfaces[0].command, /exec fish -l/);
     assert.equal(creation.params.workspace_env.PI_GOAL_ID, target.id);
     assert.equal(creation.params.operation_id, creation.params.workspace_env.PI_GOAL_RESUME_TOKEN);
@@ -461,16 +507,18 @@ test("closed-goal resume preserves caller, saved session, jj files, progress, an
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
-test("resume validates missing references, live runtimes, capabilities, cancellation, and malformed inventory", async () => {
-  for (const failure of ["missing-session", "mismatched-session", "missing-workspace", "runtime", "capabilities", "cancel", "inventory"]) {
+test("resume validates session, runtime, CLI entry, capabilities, cancellation, and inventory", async () => {
+  for (const failure of ["missing-session", "mismatched-session", "missing-workspace", "runtime", "missing-cli", "capabilities", "cancel", "inventory"]) {
     const options = {};
     const app = fixture(options);
+    const originalCli = process.argv[1];
     try {
       const { source, target } = await closedTarget(app);
       if (failure === "missing-session") fs.unlinkSync(target.pi.sessionFile);
       if (failure === "mismatched-session") fs.writeFileSync(target.pi.sessionFile, '{"type":"session","id":"other"}\n');
       if (failure === "missing-workspace") fs.rmSync(target.pi.cwd, { recursive: true });
       if (failure === "runtime") lifecycleState.claimGoalRuntime(target.id, target.pi.sessionId, target.cmux.workspaceId);
+      if (failure === "missing-cli") process.argv[1] = path.join(app.root, "missing-pi-entry");
       options.rpc = async (method) => {
         if (failure === "capabilities" && method === "system.capabilities") return { capabilities: [] };
         if (failure === "inventory" && method === "window.list") return {};
@@ -481,7 +529,12 @@ test("resume validates missing references, live runtimes, capabilities, cancella
       assert.equal(registry.readGoal(source.id).status, "active");
       assert.equal(registry.readGoal(target.id).status, "parked");
       if (failure !== "cancel") assert.ok(app.notifications.some((notice) => notice.level === "error"), failure);
-    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+      if (failure === "missing-cli") {
+        const db = openWorkflowDatabase();
+        try { assert.equal(db.prepare("SELECT count(*) AS n FROM goal_resume_claims WHERE goal_id = ?").get(target.id).n, 0); }
+        finally { db.close(); }
+      }
+    } finally { process.argv[1] = originalCli; app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
   }
 });
 
@@ -566,6 +619,105 @@ test("open targets in another window are selected without creation or caller clo
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
+test("one-shot Pi in an occupied goal workspace does not attach even with inherited PI_GOAL_ID", async () => {
+  for (const inheritedGoalId of [false, true]) {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      const before = registry.readGoal(goal.id);
+      if (inheritedGoalId) process.env.PI_GOAL_ID = goal.id;
+      app.ctx.sessionManager.getSessionId = () => "one-shot-session";
+      app.ctx.sessionManager.getSessionFile = () => undefined;
+      await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+      assert.equal(await app.events.get("tool_call")({ type: "read", input: {} }, app.ctx), undefined);
+      assert.equal(app.effects.includes("shutdown"), false);
+      assert.deepEqual(registry.readGoal(goal.id), before);
+      const db = openWorkflowDatabase();
+      try {
+        assert.equal(db.prepare("SELECT session_id FROM goal_runtimes WHERE goal_id = ?").get(goal.id).session_id, "session-test");
+      } finally { db.close(); }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("session identity wins over inherited selectors so duplicate goal runtimes stay blocked", async () => {
+  for (const inheritedGoalId of [false, true]) {
+    const app = fixture();
+    try {
+      const goalA = await attach(app);
+      const goalB = registry.writeGoal({ ...goalA, id: "goal-b", name: "Goal B", slug: "goal-b",
+        status: "parked", jj: { ...goalA.jj, workspaceRoot: `${app.repository}-b` },
+        pi: { sessionId: "session-b", cwd: `${app.repository}-b` },
+        cmux: { workspaceId: "CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC" } });
+      lifecycleState.claimGoalRuntime(goalB.id, "session-b", goalB.cmux.workspaceId, undefined, process.ppid);
+      if (inheritedGoalId) process.env.PI_GOAL_ID = goalA.id;
+      app.ctx.sessionManager.getSessionId = () => "session-b";
+      assert.equal(registry.goalForContext(process.env.PI_GOAL_ID, process.env.CMUX_WORKSPACE_ID, "session-b")?.id, goalB.id);
+      await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+      assert.ok(app.effects.includes("shutdown"));
+      assert.equal((await app.events.get("tool_call")({ type: "read", input: {} }, app.ctx)).block, true);
+      assert.equal(registry.readGoal(goalA.id).pi.sessionId, "session-test");
+      assert.equal(registry.readGoal(goalB.id).pi.sessionId, "session-b");
+      const db = openWorkflowDatabase();
+      try {
+        assert.equal(db.prepare("SELECT pid FROM goal_runtimes WHERE goal_id = ?").get(goalB.id).pid, process.ppid);
+      } finally { db.close(); }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("plan mode agrees with goal lifecycle about one-shot attachment", async () => {
+  for (const inheritedGoalId of [false, true]) {
+    const app = fixture();
+    try {
+      const goal = await attach(app);
+      planMode(app.pi);
+      if (inheritedGoalId) process.env.PI_GOAL_ID = goal.id;
+      app.ctx.sessionManager.getSessionId = () => "one-shot-session";
+      await app.commands.get("plan").handler("", app.ctx);
+      assert.match(app.notifications.at(-1).message, /No goal is attached/);
+      const oneShotPrompt = await app.events.get("before_agent_start")({ systemPrompt: "Base" }, app.ctx);
+      assert.match(oneShotPrompt.systemPrompt, /No goal is attached/);
+      app.ctx.sessionManager.getSessionId = () => "session-test";
+      await app.commands.get("plan").handler("", app.ctx);
+      await app.commands.get("plan").handler("", app.ctx);
+      assert.match(app.notifications.at(-1).message, /When a durable plan is useful/);
+      const ownerPrompt = await app.events.get("before_agent_start")({ systemPrompt: "Base" }, app.ctx);
+      assert.match(ownerPrompt.systemPrompt, /Small tasks can skip plan creation/);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("first goal startup with explicit goal ID binds its new session", async () => {
+  const app = fixture();
+  try {
+    const now = new Date().toISOString();
+    const goal = registry.writeGoal({
+      version: 1, id: "new-goal", name: "New goal", slug: "new-goal", status: "creating",
+      createdAt: now, updatedAt: now, repositoryRoot: app.repository,
+      jj: { workspaceRoot: app.repository, workspaceName: "default", changeId: "sourcechange",
+        commitId: "sourcecommit", ancestry: "existing" },
+      pi: {}, cmux: { workspaceId: "pending-new-goal" }, externalRuns: [],
+    });
+    registry.updateGoal(goal.id, current => ({ ...current, cmux: { workspaceId: process.env.CMUX_WORKSPACE_ID } }));
+    assert.equal(registry.goalForContext(undefined, process.env.CMUX_WORKSPACE_ID, "session-test"), null);
+    await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+    assert.equal(registry.readGoal(goal.id).pi.sessionId, undefined);
+    const db = openWorkflowDatabase();
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM goal_runtimes WHERE goal_id = ?").get(goal.id).n, 0);
+    } finally { db.close(); }
+    registry.updateGoal(goal.id, current => ({ ...current, cmux: { workspaceId: "pending-new-goal" } }));
+    assert.equal(registry.goalForContext(undefined, process.env.CMUX_WORKSPACE_ID, "session-test"), null);
+    process.env.PI_GOAL_ID = goal.id;
+    await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+    assert.equal(registry.readGoal(goal.id).pi.sessionId, "session-test");
+    assert.equal(registry.readGoal(goal.id).cmux.workspaceId, process.env.CMUX_WORKSPACE_ID);
+    assert.equal(await app.events.get("tool_call")({ type: "read", input: {} }, app.ctx), undefined);
+    assert.equal(app.effects.includes("shutdown"), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("resumed startup binds identity before projecting progress; duplicates cannot execute tools", async () => {
   for (const duplicate of [false, true]) {
     const app = fixture();
@@ -623,7 +775,8 @@ test("registry validates, persists atomically, and resolves context", () => {
       externalRuns: [],
     });
     assert.equal(registry.readGoal(goal.id)?.name, "Safe goal");
-    assert.equal(registry.goalForContext(undefined, process.env.CMUX_WORKSPACE_ID, undefined)?.id, goal.id);
+    assert.equal(registry.goalForContext(undefined, process.env.CMUX_WORKSPACE_ID, undefined), null);
+    assert.equal(registry.goalForContext(undefined, process.env.CMUX_WORKSPACE_ID, "session-test")?.id, goal.id);
     assert.equal(registry.findGoal("goal-")?.id, goal.id);
     const database = registry.workflowDatabasePath();
     const directoryMode = fs.statSync(path.dirname(database)).mode & 0o777;
@@ -696,11 +849,849 @@ test("goal-delete forgets and removes a closed, clean, completed fork", async ()
 
     assert.equal(registry.readGoal(target.id), null);
     assert.equal(fs.existsSync(workspaceRoot), false);
-    assert.ok(app.calls.some((call) => call.command === "jj" && call.args.includes("forget") && call.args.includes("goal-delete")));
+    assert.ok(app.calls.some((call) => call.command === "jj" && call.args.includes("forget") && call.args.includes("goal-delete") && call.args.includes("--ignore-working-copy")));
+    assert.ok(app.calls.some((call) => call.command === "jj" && call.args.includes("list") && call.args.includes("--ignore-working-copy")));
+    const checks = app.calls.filter((call) => call.args.includes("diff"));
+    assert.equal(checks.length, 2, "recheck disk changes after confirmation");
+    assert.ok(checks.every(call => call.args.includes("snapshot.auto-update-stale=false")), "never recover a checkout during a cleanliness check");
     assert.match(app.notifications.at(-1).message, /Deleted completed goal/);
   } finally {
     app.restore();
     fs.rmSync(app.root, { recursive: true, force: true });
+  }
+});
+
+test("archiving a closed fork retains SQLite and chat history but blocks resume", async () => {
+  const options = { workspaceNames: "default\narchive-goal\n" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "archive-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    const goal = registry.writeGoal({ ...source, id: "archive-goal", name: "Archive goal", slug: "archive-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "archive-goal", ancestry: "independent" },
+      pi: { sessionId: "archive-session", sessionFile: app.sessionFile, cwd: workspaceRoot },
+      cmux: { workspaceId: "17171717-1717-4717-8717-171717171717" } });
+    progressHelpers.addGoalTask(goal.id, "Keep history", "user");
+    assert.equal(registry.goalForContext(goal.id, goal.cmux.workspaceId, goal.pi.sessionId)?.id, goal.id);
+    app.confirms.push(false);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.confirmPrompts.at(-1)[1], /Only unbookmarked empty goal tips may be abandoned; bookmarks and nonempty work remain/);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    assert.equal(fs.existsSync(workspaceRoot), true);
+    assert.ok(!app.calls.some((call) => call.args.includes("forget") || call.args.includes("abandon")));
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    const archived = registry.readGoal(goal.id);
+    assert.equal(archived.archive.state, "archived");
+    assert.equal(archived.status, "done");
+    assert.equal(fs.existsSync(workspaceRoot), false);
+    assert.equal(fs.existsSync(app.sessionFile), true);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks[0].text, "Keep history");
+    assert.equal(registry.goalForContext(goal.id, goal.cmux.workspaceId, goal.pi.sessionId), null);
+    assert.throws(() => lifecycleState.claimGoalRuntime(goal.id, goal.pi.sessionId, goal.cmux.workspaceId), /Archived goals/);
+    assert.ok(app.calls.some((call) => call.args.includes("forget") && call.args.includes("archive-goal")));
+    await app.commands.get("goal-archives").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /Saved Pi session:.*saved-session\.jsonl/);
+    assert.match(app.notifications.at(-1).message, /jj change: sourcechange/);
+    await app.commands.get("goal-resume").handler(goal.id, app.ctx);
+    assert.equal(app.cmuxCalls.some((call) => call.method === "workspace.create"), false);
+    const replacement = path.join(app.root, "replacement-checkout");
+    fakeManagedWorkspace(app, replacement);
+    options.workspaceRoots = { "archive-goal": replacement };
+    const callsBefore = app.calls.length;
+    app.confirms.push(true);
+    await app.commands.get("goal-delete").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id), null);
+    assert.equal(fs.existsSync(replacement), true);
+    assert.equal(app.calls.slice(callsBefore).filter((call) => call.args.includes("forget")).length, 0,
+      "deleting an archived record must never forget a reused jj workspace name");
+    const db = openWorkflowDatabase();
+    try { assert.equal(db.prepare("SELECT count(*) AS n FROM goal_archives WHERE goal_id = ?").get(goal.id).n, 0); }
+    finally { db.close(); }
+    assert.equal(fs.existsSync(app.sessionFile), true, "deletion preserves the saved chat file");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("agent archive lists goals and archives an explicit batch after one confirmation", async () => {
+  const app = fixture({ workspaceNames: "default\nfirst-archive\nsecond-archive\n" });
+  try {
+    const source = await attach(app);
+    const goals = ["first-archive", "second-archive"].map((id) => {
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", id);
+      fakeManagedWorkspace(app, workspaceRoot);
+      return registry.writeGoal({ ...source, id, name: id, slug: id, status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: id, ancestry: "independent" },
+        pi: { sessionId: `${id}-session`, sessionFile: app.sessionFile, cwd: workspaceRoot },
+        cmux: { workspaceId: `cmux-${id}` } });
+    });
+    const listed = await app.tools.get("goal_archive_candidates").execute("list", {}, undefined, undefined, app.ctx);
+    assert.deepEqual(goals.map((goal) => goal.id).sort(), listed.details.goals.filter((item) => goals.some((goal) => goal.id === item.id)).map((item) => item.id).sort());
+    const archive = app.tools.get("goal_archive");
+    app.confirms.push(false);
+    const cancelled = await archive.execute("cancel", { selectors: goals.map((goal) => goal.id) }, undefined, undefined, app.ctx);
+    assert.equal(cancelled.details.status, "cancelled");
+    assert.ok(goals.every((goal) => fs.existsSync(goal.jj.workspaceRoot)));
+    app.confirms.push(true);
+    const result = await archive.execute("apply", { selectors: goals.map((goal) => goal.id) }, undefined, undefined, app.ctx);
+    assert.equal(result.details.status, "completed");
+    assert.deepEqual(result.details.results.map((entry) => entry.status), ["archived", "archived"]);
+    assert.equal(app.confirmPrompts.length, 2, "one prompt per batch, including the cancelled attempt");
+    assert.ok(app.confirmPrompts[1][1].includes(goals[0].id) && app.confirmPrompts[1][1].includes(goals[1].id));
+    assert.ok(goals.every((goal) => !fs.existsSync(goal.jj.workspaceRoot) && registry.readGoal(goal.id).archive.state === "archived"));
+    assert.ok(fs.existsSync(app.sessionFile));
+    assert.equal(app.calls.filter((call) => call.args.includes("forget")).length, 2);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("agent archive stops a batch after an incomplete goal and reports remaining goals as skipped", async () => {
+  const options = { workspaceNames: "default\nfirst-archive\nsecond-archive\n" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const goals = ["first-archive", "second-archive"].map((id) => {
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", id);
+      fakeManagedWorkspace(app, workspaceRoot);
+      return registry.writeGoal({ ...source, id, name: id, slug: id, status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: id, ancestry: "independent" },
+        pi: { sessionId: `${id}-session`, cwd: workspaceRoot }, cmux: { workspaceId: `cmux-${id}` } });
+    });
+    options.exec = async (_command, args) => args.includes("forget") && args.includes("first-archive")
+      ? { code: 1, stdout: "", stderr: "forget failed" } : undefined;
+    app.confirms.push(true);
+    const result = await app.tools.get("goal_archive").execute("batch", { selectors: goals.map((goal) => goal.id) }, undefined, undefined, app.ctx);
+    assert.equal(result.details.status, "partial");
+    assert.deepEqual(result.details.results.map((entry) => entry.status), ["failed", "skipped"]);
+    assert.equal(registry.readGoal(goals[0].id).archive.state, "archiving");
+    assert.equal(fs.existsSync(goals[1].jj.workspaceRoot), true);
+    assert.equal(registry.readGoal(goals[1].id).archive, undefined);
+    assert.equal(app.confirmPrompts.length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("agent batch preflights every goal and rechecks each checkout after confirmation", async () => {
+  for (const scenario of ["preflight", "after-confirmation", "resume-claim"]) {
+    const options = { workspaceNames: "default\nfirst-archive\nsecond-archive\n" };
+    const app = fixture(options);
+    try {
+      const source = await attach(app);
+      const goals = ["first-archive", "second-archive"].map((id) => {
+        const workspaceRoot = path.join(app.root, "workspaces", "repo", id);
+        fakeManagedWorkspace(app, workspaceRoot);
+        return registry.writeGoal({ ...source, id, name: id, slug: id, status: "done",
+          jj: { ...source.jj, workspaceRoot, workspaceName: id, ancestry: "independent" },
+          pi: { sessionId: `${id}-session`, cwd: workspaceRoot }, cmux: { workspaceId: `cmux-${id}` } });
+      });
+      const file = path.join(goals[1].jj.workspaceRoot, "late-untracked.txt");
+      if (scenario === "preflight") fs.writeFileSync(file, "keep\n");
+      if (scenario === "resume-claim") {
+        const token = lifecycleState.reserveGoalResume(goals[1].id);
+        lifecycleState.settleGoalResume(goals[1].id, token);
+      }
+      if (scenario === "after-confirmation") {
+        const confirm = app.ctx.ui.confirm;
+        app.ctx.ui.confirm = async (...args) => {
+          const answer = await confirm(...args);
+          fs.writeFileSync(file, "keep\n");
+          return answer;
+        };
+      }
+      app.confirms.push(true);
+      const archive = app.tools.get("goal_archive");
+      const selectors = goals.map((goal) => goal.id);
+      if (scenario !== "after-confirmation") {
+        await assert.rejects(archive.execute("batch", { selectors }, undefined, undefined, app.ctx),
+          scenario === "preflight" ? /untracked or ignored file/ : /outcome is unresolved/);
+        assert.equal(app.confirmPrompts.length, 0);
+        assert.ok(goals.every((goal) => fs.existsSync(goal.jj.workspaceRoot) && !registry.readGoal(goal.id).archive));
+        if (scenario === "preflight") {
+          fs.rmSync(file);
+          await assert.rejects(archive.execute("duplicates", { selectors: [selectors[0], selectors[0]] }, undefined, undefined, app.ctx), /distinct goals/);
+          app.ctx.hasUI = false;
+          await assert.rejects(archive.execute("no-ui", { selectors }, undefined, undefined, app.ctx), /interactive batch confirmation/);
+          assert.equal(app.confirmPrompts.length, 0);
+        }
+      } else {
+        const result = await archive.execute("batch", { selectors }, undefined, undefined, app.ctx);
+        assert.deepEqual(result.details.results.map((item) => item.status), ["archived", "failed"]);
+        assert.equal(fs.existsSync(goals[0].jj.workspaceRoot), false);
+        assert.equal(fs.readFileSync(file, "utf8"), "keep\n");
+        assert.equal(registry.readGoal(goals[1].id).archive, undefined);
+        assert.equal(app.confirmPrompts.length, 1);
+      }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("agent archive cancellation stops before confirmation or between completed removals", async () => {
+  for (const scenario of ["before", "confirmation", "after-first"]) {
+    const app = fixture({ workspaceNames: "default\nfirst-archive\nsecond-archive\n" });
+    try {
+      const source = await attach(app);
+      const goals = ["first-archive", "second-archive"].map((id) => {
+        const workspaceRoot = path.join(app.root, "workspaces", "repo", id);
+        fakeManagedWorkspace(app, workspaceRoot);
+        return registry.writeGoal({ ...source, id, name: id, slug: id, status: "done",
+          jj: { ...source.jj, workspaceRoot, workspaceName: id, ancestry: "independent" },
+          pi: { sessionId: `${id}-session`, cwd: workspaceRoot }, cmux: { workspaceId: `cmux-${id}` } });
+      });
+      const controller = new AbortController();
+      if (scenario === "before") controller.abort();
+      if (scenario === "confirmation") {
+        const confirm = app.ctx.ui.confirm;
+        app.ctx.ui.confirm = async (...args) => { const answer = await confirm(...args); controller.abort(); return answer; };
+      }
+      if (scenario === "after-first") {
+        const notify = app.ctx.ui.notify;
+        app.ctx.ui.notify = (...args) => {
+          notify(...args);
+          if (args[0].includes("Goal archived, but its empty jj tip was not abandoned")) controller.abort();
+        };
+      }
+      app.confirms.push(true);
+      const result = await app.tools.get("goal_archive").execute("cancel", { selectors: goals.map((goal) => goal.id) },
+        controller.signal, undefined, app.ctx);
+      if (scenario === "after-first") {
+        assert.equal(result.details.status, "partial");
+        assert.deepEqual(result.details.results.map((entry) => entry.status), ["archived", "skipped"]);
+        assert.equal(fs.existsSync(goals[0].jj.workspaceRoot), false);
+        assert.equal(fs.existsSync(goals[1].jj.workspaceRoot), true);
+      } else {
+        assert.equal(result.details.status, "cancelled");
+        assert.equal(app.confirmPrompts.length, scenario === "before" ? 0 : 1);
+        assert.ok(goals.every((goal) => fs.existsSync(goal.jj.workspaceRoot) && !registry.readGoal(goal.id).archive));
+      }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("batch preflight protects saved sessions belonging to other and archived goals", async () => {
+  const options = { workspaceNames: "default\nfirst-goal\nsecond-goal\n", fileList: "retained-session.jsonl\0" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const secondRoot = path.join(app.root, "workspaces", "repo", "second-goal");
+    fakeManagedWorkspace(app, secondRoot);
+    const retained = path.join(secondRoot, "retained-session.jsonl");
+    fs.writeFileSync(retained, "retained chat\n");
+    const firstRoot = path.join(app.root, "workspaces", "repo", "first-goal");
+    fakeManagedWorkspace(app, firstRoot);
+    const first = registry.writeGoal({ ...source, id: "first-goal", name: "First", slug: "first-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot: firstRoot, workspaceName: "first-goal", ancestry: "independent" },
+      pi: { sessionId: "first-session", sessionFile: retained, cwd: firstRoot }, cmux: { workspaceId: "34343434-3434-4434-8434-343434343434" } });
+    const second = registry.writeGoal({ ...source, id: "second-goal", name: "Second", slug: "second-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot: secondRoot, workspaceName: "second-goal", ancestry: "independent" },
+      pi: { sessionId: "second-session", sessionFile: app.sessionFile, cwd: secondRoot }, cmux: { workspaceId: "35353535-3535-4535-8535-353535353535" } });
+    await assert.rejects(app.tools.get("goal_archive").execute("cross", { selectors: [first.id, second.id] }, undefined, undefined, app.ctx),
+      /saved Pi session resolves inside/);
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.equal(fs.readFileSync(retained, "utf8"), "retained chat\n");
+    assert.ok([first, second].every((goal) => fs.existsSync(goal.jj.workspaceRoot) && !registry.readGoal(goal.id).archive));
+    const db = openWorkflowDatabase();
+    try { db.prepare("INSERT INTO goal_archives(goal_id,state,original_status,started_at,archived_at) VALUES (?,?,?,?,?)")
+      .run(first.id, "archived", "done", new Date().toISOString(), new Date().toISOString()); }
+    finally { db.close(); }
+    await assert.rejects(app.tools.get("goal_archive").execute("archived-owner", { selectors: [second.id] }, undefined, undefined, app.ctx),
+      /saved Pi session resolves inside/);
+    assert.equal(fs.readFileSync(retained, "utf8"), "retained chat\n");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("manual archive accepts any status only when the goal workspace and Pi are closed", async () => {
+  const options = { openWorkspaceId: "18181818-1818-4818-8818-181818181818", workspaceNames: "default\nactive-goal\n" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "active-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    const goal = registry.writeGoal({ ...source, id: "active-goal", name: "Active goal", slug: "active-goal", status: "active",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "active-goal", ancestry: "independent" },
+      pi: { sessionId: "active-session", cwd: workspaceRoot },
+      cmux: { workspaceId: options.openWorkspaceId } });
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /Close the goal's cmux workspace/);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    options.openWorkspaceId = undefined;
+    options.exec = async (_command, args) => args.includes("diff") ? { code: 0, stdout: "M unsaved.txt\n", stderr: "" } : undefined;
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /not empty/);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    options.exec = undefined;
+    fs.writeFileSync(path.join(workspaceRoot, "ignored-secret.txt"), "ignored but not disposable\n");
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /untracked or ignored file/);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    fs.rmSync(path.join(workspaceRoot, "ignored-secret.txt"));
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.originalStatus, "active");
+    assert.equal(registry.readGoal(goal.id).status, "parked", "archive must not claim an unfinished goal is done");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("archived saved sessions are denied on startup before any tools can run", async () => {
+  for (const state of ["archiving", "archived"]) {
+    const app = fixture();
+    try {
+      const source = await attach(app);
+      const goal = registry.writeGoal({ ...source, id: `startup-${state}`, name: `Startup ${state}`, slug: `startup-${state}`,
+        status: "parked", jj: { ...source.jj, workspaceRoot: path.join(app.root, "workspaces", state), ancestry: "independent" },
+        pi: { sessionId: `session-${state}`, cwd: path.join(app.root, "workspaces", state) },
+        cmux: { workspaceId: `workspace-${state}` } });
+      const db = openWorkflowDatabase();
+      try { db.prepare("INSERT INTO goal_archives(goal_id,state,original_status,started_at,archived_at) VALUES (?,?,?,?,?)")
+        .run(goal.id, state, "parked", new Date().toISOString(), state === "archived" ? new Date().toISOString() : null); }
+      finally { db.close(); }
+      process.env.PI_GOAL_ID = goal.id;
+      process.env.CMUX_WORKSPACE_ID = goal.cmux.workspaceId;
+      app.ctx.sessionManager.getSessionId = () => goal.pi.sessionId;
+      await app.events.get("session_start")({ reason: "startup" }, app.ctx);
+      assert.ok(app.effects.includes("shutdown"), state);
+      assert.equal((await app.events.get("tool_call")({ type: "read", input: {} }, app.ctx)).block, true);
+      assert.match(app.notifications.at(-1).message, /Refusing archived goal runtime/);
+      assert.equal(registry.readGoal(goal.id).pi.sessionId, goal.pi.sessionId);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("archive refuses an unresolved resume claim even after its busy bit clears", async () => {
+  const app = fixture({ workspaceNames: "default\nuncertain-goal\n" });
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "uncertain-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    const goal = registry.writeGoal({ ...source, id: "uncertain-goal", name: "Uncertain goal", slug: "uncertain-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "uncertain-goal", ancestry: "independent" },
+      pi: { sessionId: "uncertain-session", cwd: workspaceRoot }, cmux: { workspaceId: "26262626-2626-4262-8262-262626262626" } });
+    const token = lifecycleState.reserveGoalResume(goal.id);
+    lifecycleState.settleGoalResume(goal.id, token);
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /outcome is unresolved/);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    assert.equal(fs.existsSync(workspaceRoot), true);
+    assert.ok(!app.calls.some((call) => call.args.includes("forget") || call.args.includes("abandon")));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("archived goal paths stay reserved for new workspace destinations", async () => {
+  const app = fixture();
+  try {
+    const source = await attach(app);
+    const old = path.join(app.root, "workspaces", "repo", "repeat");
+    const goal = registry.writeGoal({ ...source, id: "old-repeat", name: "Repeat", slug: "repeat", status: "done",
+      jj: { ...source.jj, workspaceRoot: old, workspaceName: "old-repeat", ancestry: "independent" },
+      pi: { sessionId: "old-repeat-session", cwd: old }, cmux: { workspaceId: "27272727-2727-4272-8272-272727272727" } });
+    const db = openWorkflowDatabase();
+    try { db.prepare("INSERT INTO goal_archives(goal_id,state,original_status,started_at,archived_at) VALUES (?,?,?,?,?)")
+      .run(goal.id, "archived", "done", new Date().toISOString(), new Date().toISOString()); }
+    finally { db.close(); }
+    const destination = registry.deriveWorkspaceDestination(app.repository, "repeat", "new-repeat-goal");
+    assert.notEqual(destination, old);
+    assert.match(destination, /repeat-new-re/);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("failed jj forget leaves a resumable archive checkpoint and retry preserves history", async () => {
+  const options = { workspaceNames: "default\nretry-goal\n" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "retry-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    const goal = registry.writeGoal({ ...source, id: "retry-goal", name: "Retry goal", slug: "retry-goal", status: "parked",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "retry-goal", ancestry: "independent" },
+      pi: { sessionId: "retry-session", cwd: workspaceRoot }, cmux: { workspaceId: "19191919-1919-4919-8919-191919191919" } });
+    options.exec = async (_command, args) => args.includes("forget") ? { code: 1, stdout: "", stderr: "forget failed" } : undefined;
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archiving");
+    assert.equal(fs.existsSync(workspaceRoot), true, "a failed forget leaves the verified checkout intact for retry");
+    assert.equal(registry.readGoal(goal.id).archive.tip.commitId, "a".repeat(40));
+    assert.equal(registry.goalForContext(goal.id, goal.cmux.workspaceId, goal.pi.sessionId), null);
+    assert.throws(() => lifecycleState.reserveGoalResume(goal.id), /Archived goals/);
+    options.exec = undefined;
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+    assert.equal(fs.existsSync(workspaceRoot), false);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("archive refuses a replacement repository even with an empty working-copy change", async () => {
+  const app = fixture({ workspaceNames: "default\nreplacement\n" });
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "replacement");
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    const initialized = spawnSync("jj", ["git", "init", workspaceRoot], { cwd: app.root, encoding: "utf8" });
+    assert.equal(initialized.status, 0, initialized.stderr);
+    fs.writeFileSync(path.join(workspaceRoot, "unique.txt"), "do not lose this repository\n");
+    const status = spawnSync("jj", ["-R", workspaceRoot, "status"], { cwd: app.root, encoding: "utf8" });
+    assert.equal(status.status, 0, status.stderr);
+    const next = spawnSync("jj", ["-R", workspaceRoot, "new"], { cwd: app.root, encoding: "utf8" });
+    assert.equal(next.status, 0, next.stderr);
+    const goal = registry.writeGoal({ ...source, id: "replacement", name: "Replacement", slug: "replacement", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "default", ancestry: "independent" },
+      pi: { sessionId: "replacement-session", cwd: workspaceRoot }, cmux: { workspaceId: "24242424-2424-4242-8242-242424242424" } });
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /different jj repository/);
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "unique.txt"), "utf8"), "do not lose this repository\n");
+    assert.ok(fs.existsSync(path.join(workspaceRoot, ".jj", "repo")));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("partial archive removal resumes from an identity-pinned quarantine without touching a replacement", async () => {
+  const options = { workspaceNames: "default\npartial-goal\n", fileList: "tracked.txt\0" };
+  const app = fixture(options);
+  const originalRemove = fs.rmSync;
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "partial-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    fs.writeFileSync(path.join(workspaceRoot, "tracked.txt"), "tracked work\n");
+    const goal = registry.writeGoal({ ...source, id: "partial-goal", name: "Partial goal", slug: "partial-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "partial-goal", ancestry: "independent" },
+      pi: { sessionId: "partial-session", cwd: workspaceRoot }, cmux: { workspaceId: "25252525-2525-4252-8252-252525252525" } });
+    const quarantine = path.join(app.root, "workspaces", ".goal-archive-quarantine", goal.id);
+    let failOnce = true;
+    fs.rmSync = (file, flags) => {
+      if (file === quarantine && failOnce) {
+        failOnce = false;
+        originalRemove(path.join(file, "tracked.txt"));
+        throw new Error("partial removal");
+      }
+      return originalRemove(file, flags);
+    };
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    fs.rmSync = originalRemove;
+    assert.equal(registry.readGoal(goal.id).archive.state, "archiving");
+    assert.equal(fs.existsSync(workspaceRoot), false);
+    assert.equal(fs.existsSync(quarantine), true);
+    assert.equal(registry.readGoal(goal.id).archive.removal.ino, fs.lstatSync(quarantine).ino);
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    fs.writeFileSync(path.join(workspaceRoot, "replacement.txt"), "keep this new path\n");
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "replacement.txt"), "utf8"), "keep this new path\n");
+    assert.equal(registry.readGoal(goal.id).archive.state, "archiving");
+    originalRemove(workspaceRoot, { recursive: true });
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+    assert.equal(fs.existsSync(quarantine), false);
+    assert.equal(fs.existsSync(app.sessionFile), true);
+  } finally { fs.rmSync = originalRemove; app.restore(); originalRemove(app.root, { recursive: true, force: true }); }
+});
+
+test("archive rejects a separate .git store, unresolved creation, and session paths inside the checkout", async () => {
+  for (const scenario of ["git-store", "pending-create", "session", "symlinked-session"]) {
+    const options = { workspaceNames: "default\nprotected-goal\n", fileList: "saved.jsonl\0" };
+    const app = fixture(options);
+    try {
+      const source = await attach(app);
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", "protected-goal");
+      fakeManagedWorkspace(app, workspaceRoot);
+      const saved = path.join(workspaceRoot, "saved.jsonl");
+      fs.writeFileSync(saved, "saved chat\n");
+      if (scenario === "git-store") {
+        fs.mkdirSync(path.join(workspaceRoot, ".git", "refs"), { recursive: true });
+        fs.writeFileSync(path.join(workspaceRoot, ".git", "refs", "important"), "git-only history\n");
+      }
+      const link = path.join(app.root, "session-link.jsonl");
+      if (scenario === "symlinked-session") fs.symlinkSync(saved, link);
+      const goal = registry.writeGoal({ ...source, id: "protected-goal", name: "Protected", slug: "protected-goal",
+        status: scenario === "pending-create" ? "error" : "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: "protected-goal", ancestry: "independent" },
+        pi: { sessionId: "protected-session", sessionFile: scenario === "session" ? saved : scenario === "symlinked-session" ? link : app.sessionFile, cwd: workspaceRoot },
+        cmux: { workspaceId: scenario === "pending-create" ? "pending-protected-goal" : "30303030-3030-4030-8030-303030303030" } });
+      await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+      assert.equal(app.confirmPrompts.length, 0, scenario);
+      assert.equal(registry.readGoal(goal.id).archive, undefined, scenario);
+      assert.equal(fs.readFileSync(saved, "utf8"), "saved chat\n", scenario);
+      assert.equal(fs.existsSync(workspaceRoot), true, scenario);
+      assert.ok(!app.calls.some((call) => call.args.includes("forget")), scenario);
+      assert.match(app.notifications.at(-1).message, scenario === "git-store" ? /separate .git/ : scenario === "pending-create" ? /creation is unresolved/ : /saved Pi session resolves inside/);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("archive retry refuses a replacement jj registration after a failed forget", async () => {
+  const options = { workspaceNames: "default\nretry-goal\n" };
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "retry-goal");
+    fakeManagedWorkspace(app, workspaceRoot);
+    const goal = registry.writeGoal({ ...source, id: "retry-goal", name: "Retry", slug: "retry-goal", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "retry-goal", ancestry: "independent" },
+      pi: { sessionId: "retry-session", cwd: workspaceRoot }, cmux: { workspaceId: "31313131-3131-4131-8131-313131313131" } });
+    options.exec = async (_command, args) => args.includes("forget") ? { code: 1, stdout: "", stderr: "forget failed" } : undefined;
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archiving");
+    assert.equal(fs.existsSync(workspaceRoot), true);
+    options.exec = undefined;
+    const replacement = path.join(app.root, "other-workspace");
+    fs.mkdirSync(replacement);
+    options.workspaceRoots = { "retry-goal": replacement };
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /recorded root does not match/);
+    assert.equal(fs.existsSync(workspaceRoot), true);
+    assert.equal(fs.existsSync(replacement), true);
+    assert.equal(app.calls.filter((call) => call.args.includes("forget")).length, 1);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("archiving preserves a bookmarked empty goal tip and the nonempty parent", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+    const runJj = (args) => {
+      const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    runJj(["git", "init", app.repository]);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "archivable");
+    fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+    runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", "archivable"]);
+    fs.writeFileSync(path.join(workspaceRoot, "kept.txt"), "completed work\n");
+    runJj(["-R", workspaceRoot, "status"]);
+    runJj(["-R", workspaceRoot, "new", "-m", "Empty goal tip\n\nDisposable scratch test change."]);
+    const tip = runJj(["-R", workspaceRoot, "log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    const parent = runJj(["-R", workspaceRoot, "log", "-r", "@-", "--no-graph", "-T", "change_id"]);
+    runJj(["-R", app.repository, "bookmark", "create", "archivable-local", "-r", tip]);
+    const goal = registry.writeGoal({ ...source, id: "archivable", name: "Archivable", slug: "archivable", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "archivable", ancestry: "independent" },
+      pi: { sessionId: "archivable-session", cwd: workspaceRoot }, cmux: { workspaceId: "22222222-2222-4222-8222-222222222222" } });
+    options.exec = async (command, args) => {
+      const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    app.confirms.push(true);
+    const result = await app.tools.get("goal_archive").execute("bookmarked", { selectors: [goal.id] }, undefined, undefined, app.ctx);
+    assert.equal(result.details.results[0].status, "archived");
+    assert.equal(result.details.results[0].pruning, "retained");
+    assert.match(result.details.results[0].warning, /not abandoned/);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+    assert.equal(fs.existsSync(workspaceRoot), false);
+    assert.ok(app.notifications.some((notice) => /not abandoned/.test(notice.message)), JSON.stringify(app.notifications));
+    assert.match(runJj(["-R", app.repository, "bookmark", "list", "-T", 'name ++ "\\n"']), /archivable-local/);
+    const visible = runJj(["-R", app.repository, "log", "-r", "all()", "--no-graph", "-T", 'change_id ++ "\\n"']);
+    assert.ok(visible.split("\n").includes(tip), "the bookmarked goal tip must remain visible");
+    assert.ok(visible.split("\n").includes(parent), "nonempty completed work must remain recoverable");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("archive abandons an unbookmarked empty tip without rewriting completed work", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+    const runJj = (args) => {
+      const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    runJj(["git", "init", app.repository]);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "empty-tip");
+    fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+    runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", "empty-tip"]);
+    fs.writeFileSync(path.join(workspaceRoot, "kept.txt"), "preserved work\n");
+    runJj(["-R", workspaceRoot, "status"]);
+    runJj(["-R", workspaceRoot, "new", "-m", "Empty tip\n\nDisposable scratch test."]);
+    const tip = runJj(["-R", workspaceRoot, "log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+    const parent = runJj(["-R", workspaceRoot, "log", "-r", "@-", "--no-graph", "-T", "commit_id"]);
+    const goal = registry.writeGoal({ ...source, id: "empty-tip", name: "Empty tip", slug: "empty-tip", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "empty-tip", ancestry: "independent" },
+      pi: { sessionId: "empty-session", cwd: workspaceRoot }, cmux: { workspaceId: "32323232-3232-4232-8232-323232323232" } });
+    options.exec = async (command, args) => {
+      const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    app.confirms.push(true);
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+    assert.ok(app.notifications.some((notice) => /Abandoned unbookmarked empty goal tip/.test(notice.message)));
+    const visible = runJj(["-R", app.repository, "log", "-r", "all()", "--no-graph", "-T", 'commit_id ++ "\\n"']).split("\n");
+    assert.ok(!visible.includes(tip));
+    assert.ok(visible.includes(parent));
+    assert.equal(fs.existsSync(workspaceRoot), false);
+    assert.ok(!runJj(["-R", app.repository, "workspace", "list", "-T", 'name ++ "\\n"']).split("\n").includes("empty-tip"));
+    assert.ok(!app.calls.some((call) => call.args.includes("bookmark")));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("atomic prune guard preserves a new descendant or bookmark added just before abandon", async () => {
+  for (const scenario of ["descendant", "bookmark"]) {
+    const options = {};
+    const app = fixture(options);
+    try {
+      const source = await attach(app);
+      fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+      const runJj = (args) => {
+        const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout.trim();
+      };
+      runJj(["git", "init", app.repository]);
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", "race-tip");
+      fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+      runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", "race-tip"]);
+      fs.writeFileSync(path.join(workspaceRoot, "kept.txt"), "valuable work\n");
+      runJj(["-R", workspaceRoot, "status"]);
+      runJj(["-R", workspaceRoot, "new", "-m", "Empty tip\n\nScratch race regression."]);
+      const tip = runJj(["-R", workspaceRoot, "log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+      const goal = registry.writeGoal({ ...source, id: "race-tip", name: "Race tip", slug: "race-tip", status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: "race-tip", ancestry: "independent" },
+        pi: { sessionId: "race-session", cwd: workspaceRoot }, cmux: { workspaceId: "29292929-2929-4292-8292-292929292929" } });
+      let injected = false;
+      const otherRoot = path.join(app.root, "other-workspace");
+      options.exec = async (command, args) => {
+        if (args.includes("abandon") && !injected) {
+          injected = true;
+          if (scenario === "descendant") runJj(["-R", app.repository, "workspace", "add", otherRoot, "--name", "other", "-r", tip]);
+          else runJj(["-R", app.repository, "bookmark", "create", "new-protected", "-r", tip]);
+        }
+        const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+        return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      };
+      app.confirms.push(true);
+      await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+      assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+      assert.equal(injected, true);
+      assert.ok(app.notifications.some((notice) => notice.level === "warning" && /not abandoned/.test(notice.message)), scenario);
+      const bookmarks = runJj(["-R", app.repository, "bookmark", "list", "-r", tip, "-T", 'name ++ "\\n"']);
+      if (scenario === "bookmark") assert.match(bookmarks, /new-protected/);
+      else {
+        assert.equal(bookmarks, "", "a new descendant alone must prevent abandonment");
+        assert.equal(runJj(["-R", app.repository, "log", "-r", "parents(other@)", "--no-graph", "-T", "commit_id"]), tip);
+      }
+      assert.ok(runJj(["-R", app.repository, "log", "-r", "all()", "--no-graph", "-T", 'commit_id ++ "\\n"']).split("\n").includes(tip));
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("archive never abandons a tip with descendants or an external-remote bookmark", async () => {
+  for (const scenario of ["descendant", "external-remote"]) {
+    const options = { workspaceNames: "default\nunsafe-tip\n" };
+    const app = fixture(options);
+    try {
+      const source = await attach(app);
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", "unsafe-tip");
+      fakeManagedWorkspace(app, workspaceRoot);
+      const goal = registry.writeGoal({ ...source, id: "unsafe-tip", name: "Unsafe tip", slug: "unsafe-tip", status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: "unsafe-tip", ancestry: "independent" },
+        pi: { sessionId: "unsafe-session", cwd: workspaceRoot }, cmux: { workspaceId: "23232323-2323-4232-8232-232323232323" } });
+      options.exec = async (_command, args) => {
+        const revision = args[args.indexOf("-r") + 1];
+        if (args.includes("log") && typeof revision === "string" && revision.includes("empty()")) {
+          return { code: 0, stdout: `${"a".repeat(40)}\n`, stderr: "" };
+        }
+        if (args.includes("log") && typeof revision === "string" && revision.includes("descendants(")) {
+          return { code: 0, stdout: scenario === "descendant" ? `${"b".repeat(40)}\n` : "", stderr: "" };
+        }
+        if (args.includes("bookmark") && args.includes("list") && args.includes("-r")) {
+          return { code: 0, stdout: "unsafe-local\n", stderr: "" };
+        }
+        if (args.includes("bookmark") && args.includes("--all-remotes")) {
+          return { code: 0, stdout: "origin\n", stderr: "" };
+        }
+        return undefined;
+      };
+      app.confirms.push(true);
+      await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+      assert.equal(registry.readGoal(goal.id).archive.state, "archived");
+      assert.equal(fs.existsSync(workspaceRoot), false);
+      assert.ok(app.calls.some((call) => call.args.includes("abandon") && call.args.join(" ").includes("~bookmarks()")
+        && call.args.join(" ").includes("~remote_bookmarks()")), scenario);
+      assert.ok(!app.calls.some((call) => call.args.includes("bookmark") && call.args.includes("forget")), scenario);
+      assert.ok(app.notifications.some((notice) => notice.level === "warning" && /not abandoned/.test(notice.message)), scenario);
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("archive refuses a sparse checkout with excluded unsnapshotted tracked bytes", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+    const runJj = (args) => {
+      const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    runJj(["git", "init", app.repository]);
+    fs.writeFileSync(path.join(app.repository, "kept.txt"), "keep\n");
+    fs.writeFileSync(path.join(app.repository, "excluded.txt"), "original\n");
+    runJj(["-R", app.repository, "status"]);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "sparse-archive");
+    fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+    runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", "sparse-archive", "-r", "@"]);
+    runJj(["-R", workspaceRoot, "new", "-m", "Empty goal tip\n\nSparse archive regression."]);
+    runJj(["-R", workspaceRoot, "sparse", "set", "--clear", "--add", "kept.txt"]);
+    const excluded = path.join(workspaceRoot, "excluded.txt");
+    fs.writeFileSync(excluded, "unique unsnapshotted bytes\n");
+    assert.equal(runJj(["-R", workspaceRoot, "--config", "snapshot.auto-update-stale=false", "diff", "--summary", "-r", "@"]), "");
+    assert.match(runJj(["-R", workspaceRoot, "--ignore-working-copy", "file", "list", "-r", "@", "-T", 'path ++ "\\n"']), /excluded\.txt/);
+    const goal = registry.writeGoal({ ...source, id: "sparse-archive", name: "Sparse archive", slug: "sparse-archive", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "sparse-archive", ancestry: "independent" },
+      pi: { sessionId: "sparse-session", cwd: workspaceRoot }, cmux: { workspaceId: "36363636-3636-4636-8636-363636363636" } });
+    options.exec = async (command, args) => {
+      const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /non-full sparse checkout/);
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    assert.equal(fs.readFileSync(excluded, "utf8"), "unique unsnapshotted bytes\n");
+    assert.ok(runJj(["-R", app.repository, "workspace", "list", "-T", 'name ++ "\\n"']).split("\n").includes("sparse-archive"));
+    assert.ok(!app.calls.some((call) => call.args.includes("forget") || (call.args.includes("sparse") && call.args.includes("set"))));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-archive refuses stale jj workspaces without updating or deleting unsnapshotted files", async () => {
+  const options = {};
+  const app = fixture(options);
+  try {
+    const source = await attach(app);
+    fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+    const runJj = (args) => {
+      const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result;
+    };
+    runJj(["git", "init", app.repository]);
+    const workspaceRoot = path.join(app.root, "workspaces", "repo", "stale-archive");
+    fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+    runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", "stale-archive"]);
+    fs.writeFileSync(path.join(app.repository, "base.txt"), "base\n");
+    runJj(["-R", app.repository, "status"]);
+    runJj(["-R", app.repository, "rebase", "-r", "stale-archive@", "-d", "@"]);
+    fs.writeFileSync(path.join(workspaceRoot, "local.txt"), "unsnapshotted work\n");
+    const goal = registry.writeGoal({ ...source, id: "stale-archive", name: "Stale archive", slug: "stale-archive", status: "done",
+      jj: { ...source.jj, workspaceRoot, workspaceName: "stale-archive", ancestry: "independent" },
+      pi: { sessionId: "stale-session", cwd: workspaceRoot }, cmux: { workspaceId: "21212121-2121-4121-8121-212121212121" } });
+    options.exec = async (command, args) => {
+      const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+      return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    await app.commands.get("goal-archive").handler(goal.id, app.ctx);
+    assert.match(app.notifications.at(-1).message, /working copy is stale/);
+    assert.equal(app.confirmPrompts.length, 0);
+    assert.equal(registry.readGoal(goal.id).archive, undefined);
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "local.txt"), "utf8"), "unsnapshotted work\n");
+    assert.ok(!app.calls.some((call) => call.args.includes("forget") || call.args.includes("update-stale")));
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("goal-delete rejects stale jj workspaces without implicit recovery or losing unsnapshotted work", async () => {
+  for (const scenario of ["clean", "recorded-dirty", "disk-dirty"]) {
+    const dirty = scenario === "recorded-dirty";
+    const options = {};
+    const app = fixture(options);
+    try {
+      const source = await attach(app, "Source goal");
+      fs.rmSync(path.join(app.repository, ".jj"), { recursive: true });
+      const runJj = (args) => {
+        const result = spawnSync("jj", args, { cwd: app.root, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        return result;
+      };
+      runJj(["git", "init", app.repository]);
+      runJj(["-R", app.repository, "config", "set", "--repo", "snapshot.auto-update-stale", "true"]);
+      const workspaceName = `stale-${scenario}`;
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", workspaceName);
+      fs.mkdirSync(path.dirname(workspaceRoot), { recursive: true });
+      runJj(["-R", app.repository, "workspace", "add", workspaceRoot, "--name", workspaceName]);
+      fs.writeFileSync(path.join(app.repository, "base.txt"), "base\n");
+      runJj(["-R", app.repository, "status"]);
+      runJj(["-R", app.repository, "rebase", "-r", `${workspaceName}@`, "-d", "@"]);
+      if (dirty) {
+        runJj(["-R", app.repository, "new", "@"]);
+        fs.writeFileSync(path.join(app.repository, "extra.txt"), "unsaved goal work\n");
+        runJj(["-R", app.repository, "status"]);
+        runJj(["-R", app.repository, "restore", "--from", "@", "--to", `${workspaceName}@`, "root:extra.txt"]);
+      }
+      if (scenario === "disk-dirty") fs.writeFileSync(path.join(workspaceRoot, "local.txt"), "unsnapshotted work\n");
+      const stale = spawnSync("jj", ["-R", workspaceRoot, "--config", "snapshot.auto-update-stale=false", "diff", "--summary", "-r", "@"], { cwd: app.root, encoding: "utf8" });
+      assert.equal(stale.status, 1);
+      assert.match(stale.stderr, /working copy is stale/);
+      const target = registry.writeGoal({
+        ...source, id: workspaceName, name: workspaceName, slug: workspaceName, status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName, ancestry: "independent" },
+        pi: { sessionId: `${workspaceName}-session`, cwd: workspaceRoot },
+        cmux: { workspaceId: "16161616-1616-4616-8616-161616161616" },
+      });
+      options.exec = async (command, args) => {
+        if (args[1] === app.repository && (args.includes("list") || args.includes("forget"))
+          && !args.includes("--ignore-working-copy")) {
+          return { code: 1, stdout: "", stderr: "Error: The working copy is stale" };
+        }
+        const result = spawnSync(command, args, { cwd: app.root, encoding: "utf8" });
+        return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      };
+      await app.commands.get("goal-delete").handler(target.id, app.ctx);
+      assert.equal(app.confirmPrompts.length, 0, "stale check must not auto-update before asking permission");
+      assert.notEqual(registry.readGoal(target.id), null);
+      assert.equal(fs.existsSync(workspaceRoot), true);
+      assert.ok(!app.calls.some(call => call.args.includes("update-stale") || call.args.includes("forget")));
+      assert.ok(app.calls.some(call => call.args.includes("diff") && call.args.includes("snapshot.auto-update-stale=false")));
+      assert.match(app.notifications.at(-1).message, /working copy is stale/);
+      if (scenario === "disk-dirty") assert.equal(fs.readFileSync(path.join(workspaceRoot, "local.txt"), "utf8"), "unsnapshotted work\n");
+      if (scenario === "clean") assert.equal(fs.existsSync(path.join(workspaceRoot, "base.txt")), false, "stale checkout was not updated");
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+  }
+});
+
+test("goal-delete preserves work or replaced paths discovered after confirmation", async () => {
+  for (const replacement of [false, true]) {
+    const options = { workspaceNames: "default\nconfirmed-goal\n" };
+    const app = fixture(options);
+    try {
+      const source = await attach(app, "Source goal");
+      const workspaceRoot = path.join(app.root, "workspaces", "repo", "confirmed-goal");
+      const originalRoot = `${workspaceRoot}-original`;
+      fs.mkdirSync(workspaceRoot, { recursive: true });
+      const target = registry.writeGoal({
+        ...source, id: "confirmed-goal", name: "Confirmed goal", slug: "confirmed-goal", status: "done",
+        jj: { ...source.jj, workspaceRoot, workspaceName: "confirmed-goal", ancestry: "independent" },
+        pi: { sessionId: "confirmed-goal-session", cwd: workspaceRoot },
+        cmux: { workspaceId: "17171717-1717-4717-8717-171717171717" },
+      });
+      options.exec = async (command, args) => {
+        if (command !== "jj" || !args.includes("diff")) return;
+        return { code: 0, stdout: fs.existsSync(path.join(workspaceRoot, "new.txt")) ? "A new.txt\n" : "", stderr: "" };
+      };
+      app.ctx.ui.confirm = async () => {
+        if (replacement) {
+          fs.renameSync(workspaceRoot, originalRoot);
+          fs.mkdirSync(workspaceRoot);
+        } else fs.writeFileSync(path.join(workspaceRoot, "new.txt"), "new work\n");
+        return true;
+      };
+      await app.commands.get("goal-delete").handler(target.id, app.ctx);
+      assert.notEqual(registry.readGoal(target.id), null);
+      assert.equal(fs.existsSync(workspaceRoot), true);
+      assert.ok(!app.calls.some(call => call.args.includes("forget") || call.args.includes("update-stale")));
+      if (replacement) {
+        assert.equal(fs.existsSync(originalRoot), true);
+        assert.match(app.notifications.at(-1).message, /workspace path changed/);
+      } else {
+        assert.equal(fs.readFileSync(path.join(workspaceRoot, "new.txt"), "utf8"), "new work\n");
+        assert.equal(app.calls.filter(call => call.args.includes("diff")).length, 2);
+        assert.match(app.notifications.at(-1).message, /working-copy change is not empty/);
+      }
+    } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
   }
 });
 
@@ -773,6 +1764,41 @@ test("goal-resume parks the current goal and selects the target cmux workspace",
   } finally {
     app.restore();
   }
+});
+
+test("goal-resume picker groups active, parked, then done goals and keeps recency within groups", async () => {
+  const app = fixture({ openWorkspaceId: "workspace-parked-old" });
+  try {
+    const source = await attach(app, "Active source");
+    const add = (id, name, status, updatedAt) => registry.writeGoal({
+      ...source, id, name, slug: id, status, createdAt: updatedAt, updatedAt,
+      jj: { ...source.jj, workspaceRoot: path.join(app.root, id), workspaceName: id },
+      pi: { sessionId: `session-${id}`, cwd: path.join(app.root, id) },
+      cmux: { workspaceId: `workspace-${id}` },
+    });
+    add("done-new", "Done new", "done", "2099-01-06T00:00:00.000Z");
+    add("error-new", "Error new", "error", "2099-01-05T00:00:00.000Z");
+    add("parked-new", "Parked new", "parked", "2099-01-04T00:00:00.000Z");
+    add("creating-old", "Creating old", "creating", "2099-01-03T00:00:00.000Z");
+    add("parked-old", "Parked old", "parked", "2099-01-02T00:00:00.000Z");
+    assert.equal(registry.listGoals()[0].name, "Done new", "the registry remains newest-first");
+    app.ctx.sessionManager.getSessionId = () => "unattached-session";
+    await app.commands.get("goal-resume").handler("", app.ctx);
+    const [title, labels] = app.selectionPrompts.at(-1);
+    assert.equal(title, "Resume goal");
+    assert.deepEqual(labels.map((label) => label.match(/^\[([^\]]+)\] ([^(]+) \(/).slice(1, 3)), [
+      ["active", "Active source"], ["parked", "Parked new"], ["parked", "Parked old"],
+      ["done", "Done new"], ["error", "Error new"], ["creating", "Creating old"],
+    ]);
+    assert.equal(app.cmuxCalls.some((call) => call.method === "workspace.select"), false);
+    app.selections.push(labels[2]);
+    await app.commands.get("goal-resume").handler("", app.ctx);
+    assert.ok(app.cmuxCalls.some((call) => call.method === "workspace.select"
+      && call.params.workspace_id === "workspace-parked-old"));
+    assert.equal(registry.readGoal("parked-old").status, "active");
+    assert.equal(registry.readGoal("done-new").status, "done");
+    assert.equal(registry.readGoal("parked-new").status, "parked");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
 test("activating a goal transactionally parks every other active goal", async () => {
@@ -873,7 +1899,7 @@ test("goal-new creates an independent jj/cmux workspace from a supplied repo wit
     const launch = app.cmuxCalls.find(c => c.method === "workspace.create");
     assert.match(launch.params.layout.children[0].pane.surfaces[0].command, /-- '\/goal-description-start'$/);
     assert.doesNotMatch(launch.params.layout.children[0].pane.surfaces[0].command, /Explore options/);
-    assert.match(app.confirmPrompts[0][1], /clarifying questions about scope/);
+    assert.match(app.confirmPrompts[0][1], /use relevant available tools for read-only research.*remaining scope questions together/);
     assert.equal(app.notifications.at(-1).level, "info");
     assert.equal(app.inputPrompts.length, 0, "an explicit description bypasses the prompt");
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
@@ -905,6 +1931,7 @@ test("goal-new prompts for a description and launches a question-first turn", as
     const [goal] = registry.listGoals();
     assert.equal(app.inputPrompts[0][0], "Goal description (optional)");
     assert.equal(handoffs.readGoalDescription(goal.id), "Clarify migration scope and exclusions");
+    assert.match(app.confirmPrompts[0][1], /use relevant available tools for read-only research, then ask remaining scope questions together/);
     assert.match(app.confirmPrompts[0][1], /Clarify migration scope and exclusions/);
     assert.match(app.cmuxCalls.find(c => c.method === "workspace.create").params.layout.children[0].pane.surfaces[0].command,
       /-- '\/goal-description-start'$/);
@@ -1365,6 +2392,29 @@ test("direct cmux transport sends capability-wrapped newline-delimited v2 RPC", 
   }
 });
 
+test("a small goal needs no plan, checklist, progress mutation, or cmux todo; an optional note survives reload", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app, "Small goal");
+    app.cmuxCalls.length = 0;
+    assert.deepEqual((await app.events.get("context")({ messages: [] }, app.ctx)).messages, []);
+    assert.equal(planHelpers.readGoalPlans(goal.id).length, 0);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 0);
+    assert.equal(app.cmuxCalls.filter((call) => call.method?.startsWith("workspace.todo.")).length, 0);
+    await app.tools.get("goal_progress").execute("note", {
+      action: "set_summary", objective: "Finish the small change", nextAction: "Verify the result after resume",
+    }, undefined, undefined, app.ctx);
+    assert.equal(app.cmuxCalls.filter((call) => call.method?.startsWith("workspace.todo.")).length, 0);
+    app.events.clear(); app.tools.clear(); app.commands.clear();
+    extension(app.pi, { cmux: app.cmux });
+    await app.events.get("session_start")({ reason: "resume" }, app.ctx);
+    const context = await app.events.get("context")({ messages: [] }, app.ctx);
+    assert.match(context.messages.at(-1).content, /Verify the result after resume/);
+    assert.doesNotMatch(context.messages.at(-1).content, /Tasks:|create a checklist/);
+    assert.equal(app.cmuxCalls.filter((call) => call.method?.startsWith("workspace.todo.")).length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("durable goal progress tracks done, current, next, blockers, and decisions", async () => {
   const app = fixture();
   try {
@@ -1400,7 +2450,7 @@ test("durable goal progress tracks done, current, next, blockers, and decisions"
     assert.match(todoSet.params.items[0].text, /^\[goal:/);
 
     const prompt = await app.events.get("before_agent_start")({ systemPrompt: "base" }, app.ctx);
-    assert.match(prompt.systemPrompt, /Durable goal progress/);
+    assert.match(prompt.systemPrompt, /Saved goal notes and plans/);
     assert.match(prompt.systemPrompt, /goal-working-state/);
     const context = await app.events.get("context")({ messages: [] }, app.ctx);
     assert.match(context.messages[0].content, /SQLite is the canonical source of truth/);
@@ -1539,6 +2589,71 @@ test("bulk creation remains saved when the single cmux refresh fails", async () 
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
+test("a plan without a checklist does not create todos, and old phase-only projections are cleaned safely", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app, "Plan without todos");
+    app.cmuxCalls.length = 0;
+    const created = await planTool(app, { action: "create", content: planInput,
+      phases: [{ title: "Phase", acceptance: "Verified" }] });
+    assert.match(created.content[0].text, /Saved goal_plan create/);
+    assert.equal(planHelpers.readGoalPlans(goal.id).length, 1);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 0);
+    assert.equal(app.cmuxCalls.filter((call) => call.method === "workspace.todo.set").length, 0);
+    await app.commands.get("goal-plan").handler("", app.ctx);
+    const viewPath = app.cmuxCalls.findLast((call) => call.method === "file.open").params.path;
+    assert.doesNotMatch(fs.readFileSync(viewPath, "utf8"), /0\/0 completed|## Tasks/);
+    const unrelated = { id: "user-item", text: "Personal reminder", state: "pending", origin: "user" };
+    const legacy = { text: `[goal:${goal.id.slice(0, 8)}] Phase [pending]: Phase`, state: "pending", origin: "agent" };
+    let projected;
+    const cmux = { async rpc(method, params) {
+      if (method === "workspace.todo.list") return { items: [unrelated, legacy] };
+      if (method === "workspace.todo.set") { projected = params.items; return {}; }
+      throw Error(`Unexpected method ${method}`);
+    } };
+    await progressHelpers.syncGoalProgressToCmux(cmux, goal);
+    assert.deepEqual(projected, [unrelated]);
+    assert.equal(planHelpers.readGoalPlans(goal.id).length, 1, "cleanup does not delete a plan");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("resuming a legacy plan-only goal removes stale phase todos without erasing user todos or the plan", async () => {
+  let items = [];
+  const app = fixture({ rpc(method, params) {
+    if (method === "workspace.todo.list") return { items };
+    if (method === "workspace.todo.set") { items = params.items; return {}; }
+  } });
+  try {
+    const goal = await attach(app);
+    const plan = draftPlan(goal.id);
+    const personal = { id: "personal", text: "Personal reminder", state: "pending", origin: "user" };
+    items = [personal, { text: `[goal:${goal.id.slice(0, 8)}] Phase [pending]: ${plan.phases[0].title}`,
+      state: "pending", origin: "agent" }];
+    await app.events.get("session_start")({ reason: "resume" }, app.ctx);
+    assert.deepEqual(items, [personal]);
+    assert.equal(planHelpers.readGoalPlans(goal.id)[0].id, plan.id);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
+test("removing the last optional checklist item clears only goal-owned cmux todos", async () => {
+  let items = [{ id: "user-item", text: "Personal reminder", state: "pending", origin: "user" }];
+  const app = fixture({ rpc(method, params) {
+    if (method === "workspace.todo.list") return { items };
+    if (method === "workspace.todo.set") { items = params.items; return {}; }
+  } });
+  try {
+    const goal = await attach(app);
+    const tool = app.tools.get("goal_progress");
+    await tool.execute("add", { action: "add_task", text: "Useful checklist task" }, undefined, undefined, app.ctx);
+    assert.equal(items.length, 2);
+    assert.match(items[1].text, /^\[goal:/);
+    await tool.execute("remove", { action: "remove_task", task: "1" }, undefined, undefined, app.ctx);
+    assert.deepEqual(items, [{ id: "user-item", text: "Personal reminder", state: "pending", origin: "user" }]);
+    assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("cmux todo projection preserves todos not owned by the goal", async () => {
   const app = fixture();
   try {
@@ -1600,6 +2715,22 @@ async function batchTool(app, plan, operations, extra = {}) {
   return planTool(app, { action: "batch", plan: plan.id, expectedRevision: plan.revision,
     operations, reason: "Related verified changes", ...extra });
 }
+
+test("goal plan guidance separates confirmed constraints from nonblocking assumptions", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    const tool = app.tools.get("goal_plan");
+    const guidance = tool.promptGuidelines.join(" ");
+    assert.match(guidance, /constraints optional and limited to confirmed, goal-relevant requirements/);
+    assert.match(guidance, /unconfirmed assumptions and open questions as risks or details/);
+    assert.match(guidance, /ask before major scope expansions or unrelated tasks/);
+    assert.match(tool.parameters.properties.content.properties.constraints.description, /Do not invent a list of permissions/);
+    assert.match(tool.parameters.properties.content.properties.risks.description, /not automatic blockers/);
+    const draft = planHelpers.createGoalPlan(goal.id, { title: "Small plan", summary: "Stay on task" }, [], planSource);
+    assert.equal(draft.content.constraints, "");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
 
 test("plan batch completes a phase and starts its successor in one revision and projection", async () => {
   const app = fixture();
@@ -1929,6 +3060,55 @@ for (const [planState, phaseState, eligible] of [
   });
 }
 
+test("saved goal snapshots persist once, refresh on changes, and recover after compaction or branch navigation", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    handoffs.saveGoalDescription(goal.id, "Clarify scope before work");
+    handoffs.saveGoalHandoff(goal.id, { objective: "Keep the goal context" },
+      { sourceGoalId: goal.id, sourceSessionId: "session-test", sourceEntryId: null });
+    progressHelpers.setGoalProgressSummary(goal.id, { objective: "Implement context refresh" });
+    const start = () => app.events.get("before_agent_start")({ systemPrompt: "Base" }, app.ctx);
+    const context = messages => app.events.get("context")({ messages }, app.ctx).then(result => result.messages);
+    await start();
+    assert.deepEqual(app.persistedContext.map(m => m.customType),
+      ["goal-start-description", "goal-fork-handoff", "goal-working-state"]);
+    let messages = await context([...app.persistedContext, { role: "user", content: "Continue", timestamp: 1 }]);
+    assert.equal(messages.filter(m => m.customType?.startsWith("goal-")).length, 3);
+    assert.equal(messages.at(-1).role, "user", "old snapshots stay in the cached prefix, not after every turn");
+    await start();
+    await context(messages);
+    assert.equal(app.persistedContext.length, 3, "ordinary requests never append more messages");
+
+    progressHelpers.setGoalProgressSummary(goal.id, { objective: "Updated goal" });
+    messages = await context([...app.persistedContext, { role: "user", content: "Next", timestamp: 2 }]);
+    assert.equal(messages.filter(m => m.customType === "goal-working-state").length, 1);
+    assert.match(messages.at(-1).content, /Updated goal/);
+    assert.equal(app.persistedContext.length, 3, "the context fallback does not mutate a streaming session");
+    await app.events.get("agent_before_settle")({}, app.ctx);
+    assert.equal(app.persistedContext.length, 4);
+    messages = await context([...app.persistedContext]);
+    assert.equal(messages.filter(m => m.customType === "goal-working-state").length, 1);
+    assert.equal(messages.at(-1).content, app.persistedContext.at(-1).content);
+
+    // A compacted or navigated branch can lose the old snapshot entirely.
+    app.persistedContext.length = 0;
+    messages = await context([]);
+    assert.equal(messages.filter(m => m.customType?.startsWith("goal-")).length, 3);
+    assert.equal(app.persistedContext.length, 0, "a streaming compaction does not queue duplicate saved messages");
+    await app.events.get("agent_before_settle")({}, app.ctx);
+    assert.equal(app.persistedContext.length, 3);
+    await start();
+    assert.equal(app.persistedContext.length, 3);
+    app.persistedContext.length = 0;
+    await app.events.get("session_tree")({}, app.ctx);
+    assert.equal(app.persistedContext.length, 3);
+    app.ctx.sessionManager.getSessionId = () => "unbound-session";
+    messages = await context([...app.persistedContext]);
+    assert.equal(messages.length, 0, "a detached session never receives another goal's saved context");
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("goal context separates deferred work without changing the ledger or full show", async () => {
   const app = fixture();
   try {
@@ -1942,18 +3122,17 @@ test("goal context separates deferred work without changing the ledger or full s
     const full = progressHelpers.formatGoalProgress(goal, before);
     let context = await app.events.get("context")({ messages: [] }, app.ctx);
     const body = context.messages.at(-1).content;
-    assert.match(body, /Current work: none pending/);
-    assert.match(body, /Deferred\/retired work: 1 unfinished task/);
-    assert.ok(body.indexOf(retired.text) > body.indexOf("Deferred/retired work:"));
-    assert.doesNotMatch(body, /Open tasks/);
-    assert.match(body, /0\/1 completed/);
+    assert.match(body, /Existing current tasks: none/);
+    assert.match(body, /Deferred\/retired tasks: 1/);
+    assert.ok(body.indexOf(retired.text) > body.indexOf("Deferred/retired tasks:"));
+    assert.doesNotMatch(body, /0\/1 completed/);
     assert.deepEqual(progressHelpers.readGoalProgress(goal.id), before);
     assert.equal(progressHelpers.formatGoalProgress(goal, progressHelpers.readGoalProgress(goal.id)), full);
     plan = changePlan(plan, { action: "set_state", state: "active", approval: { sessionId: "session-test", entryId: "approval-entry" } });
     context = await app.events.get("context")({ messages: context.messages }, app.ctx);
     assert.equal(context.messages.filter((message) => message.customType === "goal-working-state").length, 1);
-    assert.match(context.messages.at(-1).content, /Current work: 1 unfinished task/);
-    assert.match(context.messages.at(-1).content, /Deferred\/retired work: 0 unfinished task/);
+    assert.match(context.messages.at(-1).content, /Existing unfinished tasks: 1 current/);
+    assert.doesNotMatch(context.messages.at(-1).content, /Deferred\/retired tasks:/);
     assert.equal(app.ctx.sessionManager.getEntries().length, 0);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
@@ -1976,10 +3155,11 @@ for (const [planState, phaseState, deferred] of [
       } finally { db.close(); }
       const context = await app.events.get("context")({ messages: [] }, app.ctx);
       const body = context.messages.at(-1).content.split("## Durable plans")[0];
-      assert.match(body, new RegExp(`Current work: ${deferred ? 1 : 2} unfinished task`));
-      assert.match(body, new RegExp(`Deferred/retired work: ${deferred ? 1 : 0} unfinished task`));
-      const row = body.indexOf(`[ ] ${task.text}`), boundary = body.indexOf("Deferred/retired work:");
-      assert.ok(deferred ? row > boundary : row < boundary);
+      assert.match(body, new RegExp(`Existing unfinished tasks: ${deferred ? 1 : 2} current`));
+      if (deferred) assert.match(body, /Deferred\/retired tasks: 1/);
+      else assert.doesNotMatch(body, /Deferred\/retired tasks:/);
+      const row = body.indexOf(`[ ] ${task.text}`), boundary = body.indexOf("Deferred/retired tasks:");
+      assert.ok(deferred ? row > boundary : row >= 0 && boundary === -1);
     } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
   });
 }
@@ -1996,8 +3176,8 @@ test("goal context shares twelve task rows across groups and prioritizes current
     let context = await app.events.get("context")({ messages: [] }, app.ctx);
     let body = context.messages.at(-1).content.split("## Durable plans")[0];
     assert.equal(body.split("\n").filter((line) => /^\[[ >]\] /.test(line)).length, 12);
-    assert.match(body, /Current work: 3 unfinished tasks/);
-    assert.match(body, /Deferred\/retired work: 15 unfinished tasks/);
+    assert.match(body, /Existing unfinished tasks: 3 current/);
+    assert.match(body, /Deferred\/retired tasks: 15/);
     assert.ok(body.indexOf("[>] Current 2") < body.indexOf("[ ] Current 0"));
     assert.ok(body.indexOf("[ ] Current 1") < body.indexOf("[ ] Deferred 0"));
     assert.match(body, /6 unfinished tasks omitted/);
@@ -2006,13 +3186,13 @@ test("goal context shares twelve task rows across groups and prioritizes current
     body = context.messages.at(-1).content.split("## Durable plans")[0];
     assert.equal(body.split("\n").filter((line) => /^\[[ >]\] /.test(line)).length, 12);
     assert.doesNotMatch(body, /\[ \] Deferred /);
-    assert.match(body, /Deferred\/retired work: 15 unfinished tasks/);
+    assert.match(body, /Deferred\/retired tasks: 15/);
     assert.match(body, /16 unfinished tasks omitted/);
     assert.equal(progressHelpers.readGoalProgress(goal.id).tasks.length, 28);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
-test("goal context counts completed tasks without listing them as unfinished work", async () => {
+test("goal context omits completed task ceremony while keeping the full legacy ledger", async () => {
   const app = fixture();
   try {
     const goal = await attach(app);
@@ -2020,10 +3200,9 @@ test("goal context counts completed tasks without listing them as unfinished wor
     progressHelpers.updateGoalTask(goal.id, task.id, "completed");
     const context = await app.events.get("context")({ messages: [] }, app.ctx);
     const body = context.messages.at(-1).content;
-    assert.match(body, /1\/1 completed/);
-    assert.match(body, /Current work: none pending/);
-    assert.match(body, /Deferred\/retired work: 0 unfinished tasks/);
-    assert.doesNotMatch(body, /\[[ >]\] Completed task/);
+    assert.match(body, /Goal resume note/);
+    assert.doesNotMatch(body, /1\/1 completed|Existing unfinished tasks|Completed task/);
+    assert.match(progressHelpers.formatGoalProgress(goal, progressHelpers.readGoalProgress(goal.id)), /Completed task/);
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
@@ -2048,7 +3227,7 @@ test("phase links are transactional and completion does not hide future scope", 
     const context = await app.events.get("context")({ messages: [{ role: "user", content: "Continue", timestamp: 1 }] }, app.ctx);
     assert.match(context.messages.at(-1).content, /Local recovery/);
     assert.match(context.messages.at(-1).content, /Automatic compaction/);
-    assert.match(context.messages.at(-1).content, /1\/1 completed/);
+    assert.doesNotMatch(context.messages.at(-1).content, /1\/1 completed/);
     const next = await app.events.get("context")({ messages: context.messages }, app.ctx);
     assert.equal(next.messages.filter((message) => message.customType === "goal-working-state").length, 1);
     assert.deepEqual(context.messages[0], next.messages[0]);
@@ -2124,6 +3303,34 @@ test("plan revision snapshots are bounded and goal deletion cascades", async () 
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
+test("plan brief reuses one full read per revision and finished plans do not urge redundant shows", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app);
+    let plan = draftPlan(goal.id);
+    const brief = planHelpers.formatPlanBrief(planHelpers.readGoalPlans(goal.id));
+    assert.match(brief, /r1 \[draft\]/);
+    assert.match(brief, /once per revision/);
+    assert.match(brief, /not repeatedly for an unchanged plan/);
+    assert.doesNotMatch(brief, /Use goal_plan show for full details|read full plan before acting/);
+    assert.match(brief, /Constraints: No manual handoff/);
+    const shown = await planTool(app, { action: "show", plan: plan.id });
+    assert.match(shown.content[0].text, /## constraints\nNo manual handoff/);
+    for (let i = 1; i <= plan.phases.length; i++) {
+      plan = changePlan(plan, { action: "update_phase", phase: String(i), phaseData: { state: "completed", note: "Verified" } });
+    }
+    plan = changePlan(plan, { action: "set_state", state: "completed" }, "All phases verified");
+    const finished = planHelpers.formatPlanBrief(planHelpers.readGoalPlans(goal.id));
+    assert.match(finished, /\[completed\]/);
+    assert.doesNotMatch(finished, /once per revision|goal_plan show|read full plan/i);
+    const context = await app.events.get("context")({ messages: [] }, app.ctx);
+    assert.doesNotMatch(context.messages.at(-1).content, /goal_plan show|read full plan/i);
+    const listed = await planTool(app, { action: "list" });
+    assert.match(listed.content[0].text, /\[completed\]/);
+    assert.match((await planTool(app, { action: "show", plan: plan.id })).content[0].text, /All phases verified/);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("plan bounds retain all unfinished phase names within a 16KiB brief", async () => {
   const app = fixture();
   try {
@@ -2142,6 +3349,22 @@ test("plan bounds retain all unfinished phase names within a 16KiB brief", async
   } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
 });
 
+test("plan mode allows a small attached goal to explore without requiring a saved plan", async () => {
+  const app = fixture();
+  try {
+    const goal = await attach(app, "Small exploration goal");
+    planMode(app.pi);
+    await app.commands.get("plan").handler("", app.ctx);
+    const prompt = await app.events.get("before_agent_start")({ systemPrompt: "base" }, app.ctx);
+    assert.match(prompt.systemPrompt, /Small tasks can skip plan creation/);
+    assert.match(prompt.systemPrompt, /Persist a plan only when the task warrants one/);
+    assert.doesNotMatch(prompt.systemPrompt, /and save the plan\.|must save|always save/i);
+    assert.match(prompt.systemPrompt, /actual user approval before activation/);
+    assert.equal((await app.events.get("tool_call")({ toolName: "write", input: { path: "code.ts" } }, app.ctx)).block, true);
+    assert.equal(planHelpers.readGoalPlans(goal.id).length, 0);
+  } finally { app.restore(); fs.rmSync(app.root, { recursive: true, force: true }); }
+});
+
 test("plan mode uses durable plan bookkeeping without temporary Markdown authority", async () => {
   const app = fixture();
   try {
@@ -2152,7 +3375,8 @@ test("plan mode uses durable plan bookkeeping without temporary Markdown authori
     await app.commands.get("plan").handler("", app.ctx);
     assert.ok(app.pi.getActiveTools().includes("goal_plan"));
     const prompt = await app.events.get("before_agent_start")({ systemPrompt: "base" }, app.ctx);
-    assert.match(prompt.systemPrompt, /SQLite plan/);
+    assert.match(prompt.systemPrompt, /Small tasks can skip plan creation/);
+    assert.match(prompt.systemPrompt, /once per revision/);
     assert.doesNotMatch(prompt.systemPrompt, /pi-plans-/);
     assert.equal(prompt.message, undefined);
     assert.equal((await app.events.get("tool_call")({ toolName: "write", input: { path: "code.ts" } }, app.ctx)).block, true);

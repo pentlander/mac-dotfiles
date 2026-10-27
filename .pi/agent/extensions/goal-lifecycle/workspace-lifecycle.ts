@@ -108,11 +108,19 @@ export async function closeGoalWorkspace(pi: ExtensionAPI, cmux: CmuxTransport, 
   updateGoal(goal.id, (current) => ({ ...current, status, updatedAt: new Date().toISOString(),
     pi: { ...current.pi, sessionFile: file, cwd: ctx.cwd } }));
   ctx.ui.notify(`Saved “${goal.name}”; closing its cmux workspace`, "info");
-  try { await cmux.rpc("workspace.close", { workspace_id: workspaceId }); }
+  try { await cmux.rpc("workspace.close", { workspace_id: workspaceId, force: true }); }
   catch (error) { throw new Error(`Goal saved as ${status}, but close was not confirmed. The workspace may remain open; retry /${status === "done" ? "goal-done" : "goal-park"}. ${error instanceof Error ? error.message : String(error)}`); }
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, `'"'"'`)}'`; }
+
+function piResumeCommand(cwd: string, sessionFile: string): string {
+  const entry = process.argv[1];
+  if (!entry || !path.isAbsolute(entry) || !fs.existsSync(entry) || !fs.statSync(entry).isFile()) {
+    throw new Error("Cannot locate the current Pi CLI entry for goal resume");
+  }
+  return `cd ${quote(cwd)} && exec ${quote(process.execPath)} ${quote(entry)} --session ${quote(sessionFile)}`;
+}
 
 export async function resumeGoalWorkspace(cmux: CmuxTransport, ctx: ExtensionCommandContext, target: GoalRecord,
   validateWorkspace: () => Promise<void>, recover = false): Promise<GoalRecord | null> {
@@ -139,6 +147,7 @@ export async function resumeGoalWorkspace(cmux: CmuxTransport, ctx: ExtensionCom
   if (appeared) return appeared;
   savedGoalSession(target, sessionFile);
   await validateWorkspace();
+  const piCommand = piResumeCommand(cwd, sessionFile);
   const token = reserveGoalResume(target.id, recover);
   let exhausted = false;
   try {
@@ -146,7 +155,7 @@ export async function resumeGoalWorkspace(cmux: CmuxTransport, ctx: ExtensionCom
       operation_id: token, title: target.name, working_directory: target.jj.workspaceRoot,
       cwd: target.jj.workspaceRoot, focus: true,
       layout: { direction: "vertical", split: 2 / 3, children: [
-        { pane: { surfaces: [{ type: "terminal", command: `cd ${quote(cwd)} && exec pi --session ${quote(sessionFile)}` }] } },
+        { pane: { surfaces: [{ type: "terminal", command: piCommand }] } },
         { pane: { surfaces: [{ type: "terminal", command: `cd ${quote(target.jj.workspaceRoot)} && exec fish -l` }] } },
       ] },
       workspace_env: { PI_GOAL_ID: target.id, PI_GOAL_RESUME_TOKEN: token },

@@ -48,6 +48,14 @@ export function goalHistorySessions(goalId: string): HistorySession[] {
   } finally { db.close(); }
 }
 
+export function retainedGoalSessionPaths(): string[] {
+  const db = openWorkflowDatabase();
+  try {
+    return db.prepare(`SELECT pi_session_file AS file FROM goals WHERE pi_session_file IS NOT NULL
+      UNION SELECT file_path AS file FROM goal_history_sessions`).all().map((row) => String(row.file));
+  } finally { db.close(); }
+}
+
 export function readGoalFindings(goalId: string): GoalFinding[] {
   const db = openWorkflowDatabase();
   try {

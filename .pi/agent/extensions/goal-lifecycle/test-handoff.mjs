@@ -13,7 +13,8 @@ const { openWorkflowDatabase } = await import('../../lib/workflow-store.mjs');
 const { migrateGoalHandoffs } = await import('../../lib/workflow-handoff-schema.mjs');
 const { migrateGoalStartDescriptions } = await import('../../lib/workflow-start-schema.mjs');
 const { parseArgs } = await import(`${root}/dist/cli/args.js`);
-const { AgentSession } = await import(`${root}/dist/index.js`);
+const { AgentSession, SessionManager } = await import(`${root}/dist/index.js`);
+const contextState = await jiti.import('./context-state.ts');
 
 function fixture(t) {
   const dir = fs.mkdtempSync('/tmp/pi-handoff-'); const previous = process.env.PI_WORKFLOW_STATE_DIR;
@@ -43,6 +44,57 @@ function fixture(t) {
   return { dir, parent, child, source, data, runtime };
 }
 
+test('real session projection retains one stable snapshot, refreshes on change and recovers after compaction or branching', () => {
+  const manager = SessionManager.inMemory();
+  const first = manager.appendMessage({ role: 'user', content: 'Start', timestamp: 1 });
+  const sent = [];
+  const pi = { sendMessage(message, options) {
+    assert.equal(options.triggerTurn, false);
+    sent.push(message);
+    manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+  } };
+  const ctx = { sessionManager: manager };
+  const sync = content => contextState.persistGoalContext(pi, ctx, 'child', 'goal-working-state', content);
+  const project = content => contextState.projectGoalContext(manager.buildSessionContext().messages, 'child', 'goal-working-state', content);
+  sync('Initial note');
+  manager.appendMessage({ role: 'user', content: 'Continue', timestamp: 2 });
+  sync('Initial note'); sync('Initial note');
+  assert.equal(sent.length, 1);
+  assert.equal(project('Initial note').at(-1).content, 'Continue', 'the snapshot stays ahead of ordinary turns');
+  assert.equal(project('New note').filter(m => m.customType === 'goal-working-state').length, 1);
+  sync('New note');
+  assert.equal(sent.length, 2);
+  assert.deepEqual(project('New note').filter(m => m.customType === 'goal-working-state').map(m => m.content), ['New note']);
+  manager.appendCompaction('Prior discussion', null, 100);
+  assert.equal(manager.buildSessionContext().messages.some(m => m.customType === 'goal-working-state'), false);
+  sync('New note');
+  assert.equal(sent.length, 3);
+  assert.deepEqual(project('New note').filter(m => m.customType === 'goal-working-state').map(m => m.content), ['New note']);
+  manager.branch(first);
+  assert.equal(manager.buildSessionContext().messages.some(m => m.customType === 'goal-working-state'), false);
+  sync('New note');
+  assert.equal(sent.length, 4);
+  assert.equal(project('New note').filter(m => m.customType === 'goal-working-state').length, 1);
+  assert.equal(contextState.projectGoalContext(manager.buildSessionContext().messages, 'child', 'goal-working-state')
+    .some(m => m.customType === 'goal-working-state'), false, 'cleared state must not leak an old snapshot');
+});
+
+test('goal snapshot survives a saved Pi session reload without another injection', t => {
+  const dir = fs.mkdtempSync('/tmp/pi-goal-context-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, path.join(dir, 'sessions'));
+  manager.appendMessage({ role: 'user', content: 'Start', timestamp: 1 });
+  const pi = { sendMessage(message, options) {
+    assert.equal(options.triggerTurn, false);
+    manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+  } };
+  contextState.persistGoalContext(pi, { sessionManager: manager }, 'child', 'goal-fork-handoff', 'Historical context');
+  const reopened = SessionManager.open(manager.getSessionFile());
+  assert.deepEqual(reopened.buildSessionContext().messages.filter(m => m.customType === 'goal-fork-handoff').map(m => m.content), ['Historical context']);
+  const duplicate = { sendMessage() { assert.fail('same snapshot must not be appended on reload'); } };
+  contextState.persistGoalContext(duplicate, { sessionManager: reopened }, 'child', 'goal-fork-handoff', 'Historical context');
+});
+
 test('handoff is durable and immutable, survives parent deletion, and cascades with child deletion', t => {
   const f = fixture(t); handoff.saveGoalHandoff(f.child.id, f.data, f.source);
   assert.deepEqual(handoff.readGoalHandoff(f.child.id).data, f.data);
@@ -68,12 +120,22 @@ test('description persists without a source goal, starts a single clarifying tur
   const app = f.runtime();
   let messages = app.context([]);
   assert.equal(messages.length, 1); assert.match(messages[0].content, /ask what belongs in scope/);
+  assert.match(messages[0].content, /Historical context only/);
+  assert.match(messages[0].content, /do not repeat answered questions/);
+  assert.doesNotMatch(messages[0].content, /Ask the user to clarify scope and boundaries before work/);
   messages = app.context(messages); assert.equal(messages.length, 1);
   const args = parseArgs(['--name', 'Child', '--', '/goal-description-start']);
   assert.deepEqual(args.messages, ['/goal-description-start']);
   await app.startDescription();
   assert.deepEqual(app.sent, [[handoff.DESCRIPTION_KICKOFF, { expandPromptTemplates: false }]]);
-  assert.match(app.sent[0][0], /scope and boundaries/);
+  assert.match(app.sent[0][0], /whatever relevant available tools and sources.*read-only operations/);
+  assert.match(app.sent[0][0], /cloud CLIs such as gcloud, SSH, MCP.*examples, not an allowlist/);
+  assert.match(app.sent[0][0], /Do not modify local or remote state, expose secrets, or run external experiments/);
+  assert.match(app.sent[0][0], /one message, a numbered list of all material questions/);
+  assert.match(app.sent[0][0], /do not ask about already-answered details or routine in-scope choices/);
+  assert.match(app.sent[0][0], /ask again only when genuinely new information reveals a blocker/);
+  assert.match(app.sent[0][0], /Do not propose a plan or carry out implementation before scope and boundaries are clarified/);
+  assert.match(app.sent[0][0], /Neither the description nor an inherited handoff approves a plan, external experiment, spending, publishing or destructive actions/);
   await app.startDescription(); assert.equal(app.sent.length, 1);
   await f.runtime().startDescription(); assert.equal(app.sent.length, 1);
   const db = openWorkflowDatabase();
@@ -131,7 +193,7 @@ test('handoff validates UTF-8 field/list/total bounds and rejects malformed data
   assert.deepEqual(handoff.validateHandoff({ objective: ' é\r\n猫 ' }), { objective: 'é\n猫' });
 });
 
-test('new child automatically gets one bounded context snapshot, without persisted duplicate messages', async t => {
+test('new child gets one bounded handoff snapshot without per-request duplicates', async t => {
   const f = fixture(t); handoff.saveGoalHandoff(f.child.id, f.data, f.source); const app = f.runtime();
   await app.fire('session_start'); assert.match(app.notices[0][0], /handoff is available/);
   let messages = [{ role: 'user', content: 'Start', timestamp: 1 }];
@@ -206,7 +268,8 @@ test('cached older database initializer is upgraded by reloaded handoff consumer
   fs.writeFileSync(consumer, fs.readFileSync(new URL('./handoff.ts', import.meta.url), 'utf8')
     .replace('"../../lib/workflow-store.mjs"', JSON.stringify(legacy))
     .replace('"../../lib/workflow-handoff-schema.mjs"', JSON.stringify(oldHandoffSchema))
-    .replace('"../../lib/workflow-start-schema.mjs"', JSON.stringify(fileURLToPath(new URL('../../lib/workflow-start-schema.mjs', import.meta.url)))));
+    .replace('"../../lib/workflow-start-schema.mjs"', JSON.stringify(fileURLToPath(new URL('../../lib/workflow-start-schema.mjs', import.meta.url))))
+    .replace('"./context-state.js"', JSON.stringify(fileURLToPath(new URL('./context-state.ts', import.meta.url)))));
   const reloaded = await jiti.import(consumer);
   assert.equal(reloaded.readGoalHandoff(f.child.id), undefined);
   assert.equal(reloaded.readGoalDescription(f.child.id), undefined);

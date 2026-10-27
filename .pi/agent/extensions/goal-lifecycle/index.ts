@@ -10,15 +10,18 @@ import {
   workspaceResult,
   type CmuxTransport,
 } from "../../lib/cmux-rpc.js";
-import { registerGoalProgress } from "./progress.js";
+import { readGoalProgress, registerGoalProgress } from "./progress.js";
+import { readGoalPlans } from "./plans.js";
 import { registerGoalHistory } from "./history-tools.js";
 import { HandoffParams, registerGoalHandoff, saveGoalHandoff, validateHandoff, saveGoalDescription, validateGoalDescription, type GoalHandoffData } from "./handoff.js";
 import { rememberGoalSession } from "./history-store.js";
 import { recordGoalStop, registerGoalStopTelemetry } from "./stop-telemetry.js";
 import { claimGoalRuntime } from "./lifecycle-state.js";
+import { archiveGoals } from "./cleanup.js";
 import { closeGoalWorkspace, listOpenGoalWorkspaces, resumeGoalWorkspace } from "./workspace-lifecycle.js";
 import {
   deleteDoneGoal,
+  deleteArchivedDoneGoal,
   deriveWorkspaceDestination,
   findGoal,
   goalForContext,
@@ -324,7 +327,7 @@ function describeGoal(goal: GoalRecord, current = false): string {
   const ancestry = goal.jj.ancestry === "existing" ? "attached" : goal.jj.ancestry;
   const runs = goal.externalRuns.slice(0, 3).map((run) => `${run.provider}:${run.id}=${run.status}`).join(", ");
   return [
-    `${marker} [${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`,
+    `${marker} [${goal.archive?.state ?? goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`,
     `    ${goal.jj.workspaceRoot} · ${goal.jj.changeId} · ${ancestry}`,
     ...(runs ? [`    runs: ${runs}`] : []),
   ].join("\n");
@@ -467,11 +470,9 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
     },
   });
 
-  pi.registerCommand("goal-delete", {
-    description: "Permanently remove a completed forked goal after its cmux workspace is closed. Usage: /goal-delete [name-or-id]",
-    handler: async (args, ctx) => {
+  const deleteCompletedCommand = async (args: string, ctx: ExtensionContext) => {
       const current = currentGoal(ctx);
-      const completed = listGoals().filter((goal) => goal.status === "done" && goal.id !== current?.id);
+      const completed = listGoals().filter((goal) => goal.status === "done" && goal.archive?.state !== "archiving" && goal.id !== current?.id);
       let goal: GoalRecord | null = null;
       const selector = args.trim();
       if (selector) goal = findGoal(selector, completed);
@@ -483,6 +484,19 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
       if (!goal) {
         ctx.ui.notify(selector ? `No unique completed goal matches “${selector}”` : "No completed goals are available to delete", selector ? "error" : "info");
+        return;
+      }
+      if (goal.archive?.state === "archived") {
+        if (!ctx.hasUI) { ctx.ui.notify("Deleting archived history requires interactive confirmation", "error"); return; }
+        if (!await ctx.ui.confirm("Permanently delete archived goal history?", [
+          `Goal: ${goal.name} (${goal.id})`,
+          "This deletes its SQLite record, plans, tasks and links. The saved Pi chat remains. No jj workspace or files will be touched.",
+        ].join("\n"))) return;
+        if (!deleteArchivedDoneGoal(goal.id, goal.updatedAt, goal.jj.workspaceRoot)) {
+          ctx.ui.notify("Archived goal changed during deletion; no record was removed", "error");
+          return;
+        }
+        ctx.ui.notify(`Deleted archived goal record: ${goal.name}`, "info");
         return;
       }
       if (goal.jj.ancestry === "existing" || path.resolve(goal.jj.workspaceRoot) === path.resolve(goal.repositoryRoot)) {
@@ -498,10 +512,14 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
 
       let workspaceExists = false;
+      let workspaceIdentity: { dev: number; ino: number } | undefined;
+      const staleGoal = "Goal working copy is stale; no deletion or checkout update was performed. "
+        + "jj workspace update-stale can overwrite unsnapshotted files. Inspect and recover this workspace separately before retrying.";
       try {
         const metadata = fs.lstatSync(workspaceRoot);
         if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error("workspace path is not a real directory");
         workspaceExists = true;
+        workspaceIdentity = { dev: metadata.dev, ino: metadata.ino };
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "ENOENT") workspaceExists = false;
         else {
@@ -511,9 +529,9 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       }
 
       if (workspaceExists) {
-        const diff = await pi.exec("jj", ["-R", workspaceRoot, "diff", "--summary", "-r", "@"], { timeout: 30_000 });
+        const diff = await pi.exec("jj", ["-R", workspaceRoot, "--config", "snapshot.auto-update-stale=false", "diff", "--summary", "-r", "@"], { timeout: 30_000 });
         if (diff.code !== 0) {
-          ctx.ui.notify(commandError(diff.stderr, "Unable to verify the goal workspace"), "error");
+          ctx.ui.notify(/working copy is stale/i.test(diff.stderr) ? staleGoal : commandError(diff.stderr, "Unable to verify the goal workspace"), "error");
           return;
         }
         if (diff.stdout.trim()) {
@@ -566,13 +584,35 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         return;
       }
 
-      const listed = await pi.exec("jj", ["-R", goal.repositoryRoot, "workspace", "list", "-T", "name ++ \"\\n\""], { timeout: 30_000 });
+      if (workspaceExists) {
+        try {
+          const metadata = fs.lstatSync(workspaceRoot);
+          if (!metadata.isDirectory() || metadata.isSymbolicLink()
+            || metadata.dev !== workspaceIdentity?.dev || metadata.ino !== workspaceIdentity?.ino) {
+            throw new Error("workspace path changed during deletion");
+          }
+        } catch (error) {
+          ctx.ui.notify(`Cannot revalidate goal workspace: ${error instanceof Error ? error.message : String(error)}`, "error");
+          return;
+        }
+        const diff = await pi.exec("jj", ["-R", workspaceRoot, "--config", "snapshot.auto-update-stale=false", "diff", "--summary", "-r", "@"], { timeout: 30_000 });
+        if (diff.code !== 0) {
+          ctx.ui.notify(/working copy is stale/i.test(diff.stderr) ? staleGoal : commandError(diff.stderr, "Unable to recheck the goal workspace"), "error");
+          return;
+        }
+        if (diff.stdout.trim()) {
+          ctx.ui.notify("Refusing to delete a goal whose jj working-copy change is not empty", "error");
+          return;
+        }
+      }
+
+      const listed = await pi.exec("jj", ["-R", goal.repositoryRoot, "--ignore-working-copy", "workspace", "list", "-T", "name ++ \"\\n\""], { timeout: 30_000 });
       if (listed.code !== 0) {
         ctx.ui.notify(commandError(listed.stderr, "Unable to list jj workspaces"), "error");
         return;
       }
       if (listed.stdout.split("\n").includes(goal.jj.workspaceName)) {
-        const forgotten = await pi.exec("jj", ["-R", goal.repositoryRoot, "workspace", "forget", goal.jj.workspaceName], { timeout: 30_000 });
+        const forgotten = await pi.exec("jj", ["-R", goal.repositoryRoot, "--ignore-working-copy", "workspace", "forget", goal.jj.workspaceName], { timeout: 30_000 });
         if (forgotten.code !== 0) {
           ctx.ui.notify(commandError(forgotten.stderr, "Unable to forget jj workspace"), "error");
           return;
@@ -584,6 +624,104 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
         return;
       }
       ctx.ui.notify(`Deleted completed goal: ${goal.name}`, "info");
+  };
+  pi.registerCommand("goal-delete", {
+    description: "Permanently remove a completed forked goal after its cmux workspace is closed. Usage: /goal-delete [name-or-id]",
+    handler: deleteCompletedCommand,
+  });
+
+  pi.registerCommand("goal-archive", {
+    description: "Archive a goal whose cmux workspace is closed, keeping its chat and SQLite history. Usage: /goal-archive [name-or-id]",
+    handler: async (args, ctx) => {
+      if (lifecycleBusy) { ctx.ui.notify("A goal lifecycle command is already running", "warning"); return; }
+      const available = listGoals().filter((goal) => goal.archive?.state !== "archived");
+      const selector = args.trim();
+      let goal = selector ? findGoal(selector, available) : null;
+      if (!selector && available.length) {
+        const labels = available.map((candidate) => `[${candidate.archive?.state ?? candidate.status}] ${candidate.name} (${candidate.id.slice(0, 8)})`);
+        const picked = await ctx.ui.select("Archive goal", labels);
+        if (picked) goal = available[labels.indexOf(picked)] ?? null;
+      }
+      if (!goal) { ctx.ui.notify(selector ? `No unique goal matches “${selector}”` : "No goals are available to archive", selector ? "error" : "info"); return; }
+      lifecycleBusy = true;
+      try {
+        const result = await archiveGoals(pi, cmux, ctx, [goal]);
+        if (result.status !== "cancelled") for (const item of result.results) {
+          ctx.ui.notify(`${item.status === "archived" ? "Archived goal" : "Archive not completed"}: ${item.name}${item.message ? ` — ${item.message}` : ""}`,
+            item.status === "archived" ? "info" : "error");
+        }
+      } catch (error) { ctx.ui.notify(`Archive not completed: ${error instanceof Error ? error.message : String(error)}`, "error"); }
+      finally { lifecycleBusy = false; }
+    },
+  });
+
+  pi.registerTool({
+    name: "goal_archive_candidates",
+    label: "List goal archive candidates",
+    description: "List registered, unarchived goals for explicit archival selection. This is a read-only inventory, not proof a checkout is closed or removable.",
+    parameters: Type.Object({ offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000 })) }),
+    async execute(_toolCallId, params) {
+      const available = listGoals().filter((goal) => goal.archive?.state !== "archived");
+      const offset = params.offset ?? 0;
+      const result = { goals: available.slice(offset, offset + 50).map((goal) => ({ id: goal.id, name: goal.name,
+        status: goal.status, updatedAt: goal.updatedAt, workspaceRoot: goal.jj.workspaceRoot, archiveState: goal.archive?.state ?? null })),
+        nextOffset: offset + 50 < available.length ? offset + 50 : null };
+      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    },
+  });
+
+  pi.registerTool({
+    name: "goal_archive",
+    label: "Archive goal workspaces",
+    description: "Archive 1–20 explicitly selected goals with one interactive confirmation. Physically remove each closed, verified managed jj workspace while retaining read-only Pi chat and SQLite history. Only unbookmarked empty tips may be abandoned; never delete bookmarks. An incomplete archive stops the batch for inspection.",
+    promptGuidelines: [
+      "Use only when the user asks to archive the selected goals; list candidates first if identities are uncertain.",
+      "One interactive confirmation lists all selected goals. Do not silently retry a failed or incomplete archive.",
+      "Bookmarks and nonempty jj changes remain; report any warning about a tip still visible in jj log.",
+    ],
+    parameters: Type.Object({ selectors: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 20 }) }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (denied || closing || lifecycleBusy) throw new Error("A goal runtime is unavailable or a lifecycle operation is running");
+      const available = listGoals();
+      const goals = params.selectors.map((selector) => {
+        const goal = selector.trim() && findGoal(selector.trim(), available);
+        if (!goal) throw new Error(`No unique goal matches ${JSON.stringify(selector)}`);
+        return goal;
+      });
+      lifecycleBusy = true;
+      try {
+        const result = await archiveGoals(pi, cmux, ctx, goals, signal);
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+      } finally { lifecycleBusy = false; }
+    },
+  });
+
+  pi.registerCommand("goal-archives", {
+    description: "List archived goals or show their saved read-only session and jj references. Usage: /goal-archives [name-or-id]",
+    handler: async (args, ctx) => {
+      const archives = listGoals().filter((goal) => goal.archive?.state === "archived");
+      const selector = args.trim();
+      if (!selector) {
+        ctx.ui.notify(archives.length ? archives.map((goal) =>
+          `${goal.name} (${goal.id.slice(0, 8)}) · archived ${goal.archive!.archivedAt ?? "unknown"}`).join("\n")
+          : "No archived goals", "info");
+        return;
+      }
+      const goal = findGoal(selector, archives);
+      if (!goal) { ctx.ui.notify(`No unique archived goal matches “${selector}”`, "error"); return; }
+      const progress = readGoalProgress(goal.id);
+      const plans = readGoalPlans(goal.id);
+      ctx.ui.notify([
+        `Archived: ${goal.name} (${goal.id})`,
+        `Original status: ${goal.archive!.originalStatus} · archived: ${goal.archive!.archivedAt ?? "unknown"}`,
+        `jj change: ${goal.jj.changeId} · commit: ${goal.jj.commitId}`,
+        `Saved Pi session: ${goal.pi.sessionFile ?? "path not recorded"} · ID: ${goal.pi.sessionId ?? "unknown"}`,
+        `Recorded Pi cwd: ${goal.pi.cwd ?? "unknown"}`,
+        ...(progress.objective ? [`Objective: ${progress.objective}`] : []),
+        ...(plans.length ? [`Plans: ${plans.map((plan) => plan.content.title).join(", ")}`] : []),
+        `Tasks: ${progress.tasks.length} · decisions: ${progress.decisions.length}`,
+        "SQLite plans and progress are retained; jj IDs do not guarantee an unreachable commit remains available.",
+      ].join("\n"), "info");
     },
   });
 
@@ -593,7 +731,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       if (denied || closing || lifecycleBusy) return;
       const goals = listGoals();
       const selected = currentGoal(ctx);
-      const eligible = goals.filter((goal) => goal.id !== selected?.id);
+      const eligible = goals.filter((goal) => !goal.archive && goal.id !== selected?.id);
       if (!eligible.length) {
         ctx.ui.notify("No other goals are available", "info");
         return;
@@ -603,10 +741,13 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       const selector = (recover ? args.trim().replace(/(?:^|\s)--recover$/, "") : args).trim();
       if (selector) target = findGoal(selector, eligible);
       else {
-        const labels = eligible.map((goal) => `[${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`);
+        const priority: Record<GoalRecord["status"], number> = { active: 0, parked: 1, done: 2, creating: 3, error: 3 };
+        // listGoals is newest-first; stable sorting retains that order within a status.
+        const choices = [...eligible].sort((a, b) => priority[a.status] - priority[b.status]);
+        const labels = choices.map((goal) => `[${goal.status}] ${goal.name} (${goal.id.slice(0, 8)})`);
         const choice = await ctx.ui.select("Resume goal", labels);
         const index = choice ? labels.indexOf(choice) : -1;
-        if (index >= 0) target = eligible[index];
+        if (index >= 0) target = choices[index];
       }
       if (!target) {
         if (selector) ctx.ui.notify(`No unique goal matches “${selector}”`, "error");
@@ -698,7 +839,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
           `Ancestry: ${ancestryText}`,
           `jj workspace: ${destination}`,
           `A new cmux workspace will launch one Pi surface and one Fish surface.${mode === "fork" ? " The current goal will be parked." : " The caller stays open; any currently active goal becomes logically parked."}`,
-          ...(description ? ["The child will automatically ask clarifying questions about scope before starting work:", description] : []),
+          ...(description ? ["The child will use relevant available tools for read-only research, then ask remaining scope questions together before starting work:", description] : []),
           ...(handoff ? ["The child will automatically start an agent turn with this local handoff. Separate plan/experiment approvals still apply:", JSON.stringify(handoff, null, 2)] : []),
         ].join("\n"),
         { signal },
@@ -871,7 +1012,7 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
       "Preserve goal_fork's interactive confirmation; omit ancestry when the user has not chosen independent versus stacked.",
       "Do not automatically retry goal_fork after partial or uncertain creation; inspect the reported goal/workspace first.",
       "Use goal_fork handoff for concise verified context, objective, constraints, next action and source references. Never copy transcripts, prompts, raw tool output, credentials or private reasoning; inherited context is not new approval.",
-      "Use description to start a question-first turn. Clarify scope and boundaries before assuming a plan is approved; when both description and handoff are supplied, the description kickoff takes precedence.",
+      "With a description, use any relevant available tools for read-only research before asking one numbered set of material scope and boundary questions. CLI, SSH, MCP, and other tools may all be appropriate; examples are not an allowlist. Do not modify local or remote state, repeat answered questions, or assume plan approval; when both description and handoff are supplied, the description kickoff takes precedence.",
     ],
     parameters: Type.Object({
       name: Type.String({ minLength: 1, maxLength: 80, description: "Short goal name; at most 80 UTF-8 bytes, no control characters" }),
@@ -888,6 +1029,14 @@ export default function goalLifecycleExtension(pi: ExtensionAPI, dependencies: G
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    const bound = goalForContext(firstString(process.env.PI_GOAL_ID, 128), firstString(process.env.CMUX_WORKSPACE_ID, 128),
+      currentSessionId(ctx), true);
+    if (bound?.archive) {
+      denied = true;
+      ctx.ui.notify(`Refusing archived goal runtime: ${bound.name} (${bound.archive.state})`, "error");
+      ctx.shutdown();
+      return;
+    }
     const goal = currentGoal(ctx);
     if (!goal) return;
     const sessionId = currentSessionId(ctx);

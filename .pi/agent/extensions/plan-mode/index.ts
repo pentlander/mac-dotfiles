@@ -31,7 +31,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	function planLocation(ctx: ExtensionContext): string {
 		const goal = goalForContext(process.env.PI_GOAL_ID, process.env.CMUX_WORKSPACE_ID, ctx.sessionManager.getSessionId());
 		return goal
-			? `Use goal_plan to read and maintain the attached goal's SQLite plan. Save drafts, phases, constraints, and acceptance criteria there; do not create a second authoritative Markdown plan. Record actual user approval before activation.`
+			? `When a durable plan is useful for the attached goal, use goal_plan for drafts, phases, constraints, and acceptance criteria rather than a second authoritative Markdown plan. Small tasks can skip plan creation. Read an existing plan once per revision when needed; reuse that result until it changes or leaves context. Record actual user approval before activation.`
 			: `No goal is attached. Draft Markdown may be saved under ${resolve(ctx.cwd, "plans")}; attach a goal to use durable SQLite plans. Never use temporary directories for plans.`;
 	}
 
@@ -119,7 +119,7 @@ Restrictions:
 - Durable plan bookkeeping with goal_plan is allowed; it does not authorize implementation.
 - ${planLocation(ctx)}
 
-Explore the code, ask clarifying questions, and save the plan.`,
+Explore the code and ask clarifying questions as needed. Persist a plan only when the task warrants one or the user asks; a saved draft is not approval.`,
 		};
 	});
 

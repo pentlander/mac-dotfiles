@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "0.87.1",
+  "lastChangelogVersion": "1.2.0",
   "defaultThinkingLevel": "high",
   "defaultProvider": "openai-codex",
   "defaultModel": "gpt-6-sol",
@@ -7,7 +7,5 @@
   "extensions": [
     "-extensions/jetbrains-bridge/index.ts"
   ],
-  "packages": [
-    "npm:pi-mcp-adapter"
-  ]
+  "packages": []
 }
