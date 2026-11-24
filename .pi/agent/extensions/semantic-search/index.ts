@@ -226,7 +226,7 @@ export default function (pi: ExtensionAPI) {
 Use this when you need to find code by concept ("where do we handle authentication", "rate limiting logic", "database connection setup") rather than by exact identifier name.
 
 For exact identifier search, use \`find_identifiers\` instead.
-For regex text search, use \`string_search\` instead.
+For literal text (log messages, config values, comments), use \`rg\` in bash.
 For code structure exploration, use \`code_nav\` instead.
 
 A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. The first query for a repository triggers resumable batched indexing; large repositories may require retrying after the tool timeout. Subsequent queries use incremental updates. Diagnostic logs are written to ~/.cache/semantic-search/search.log.
@@ -456,7 +456,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
 
   pi.on("before_agent_start", async (event) => {
     return {
-      systemPrompt: event.systemPrompt + `\n\nYou have access to \`semantic_search\` for natural-language code search. Use it when searching by concept ("authentication handling", "rate limiting logic") rather than exact names. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. Set includeSource=true when you need bounded current-file source alongside the ranked locations; cached locations are not a verified snapshot. For exact identifiers use \`find_identifiers\`, for text patterns use \`string_search\`, for code structure use \`code_nav\`.`,
+      systemPrompt: event.systemPrompt + `\n\nUse \`semantic_search\` first whenever you don't yet know where the relevant code lives: questions about behavior or concepts ("how are retries limited", "where is a workload's IP allocated", "authentication handling") rather than a known name or file. One call usually beats outlining directories or text-searching for guessed keywords, and it returns ranked functions and types with line ranges you can read directly. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. Set includeSource=true when you need bounded current-file source alongside the ranked locations; cached locations are not a verified snapshot. Once you have an exact name, use \`find_identifiers\` for its occurrences; use \`code_nav\` for the structure of a file you have found; use \`rg\` in bash only for literal text.`,
     };
   });
 }

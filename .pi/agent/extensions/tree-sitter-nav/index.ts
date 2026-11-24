@@ -1,9 +1,8 @@
 /**
  * Tree-sitter Code Navigation Extension
  *
- * Provides `code_nav`, `find_identifiers`, and `string_search` tools.
- * `code_nav` and `find_identifiers` delegate to the standalone `code-search` Rust CLI.
- * `string_search` calls `rg` directly.
+ * Provides `code_nav` and `find_identifiers`, which delegate to the standalone
+ * `code-search` Rust CLI. Literal text search is left to `rg` in bash.
  */
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -12,15 +11,13 @@ import {
   DEFAULT_MAX_LINES,
   formatSize,
   truncateHead,
-  isToolCallEventType,
 } from "@mariozechner/pi-coding-agent";
 import { StringEnum } from "@mariozechner/pi-ai";
 import { Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { resolve, sep } from "node:path";
 import { statSync } from "node:fs";
-import { execFile, execFileSync } from "node:child_process";
-import { parse as parseShell } from "shell-quote";
+import { execFileSync } from "node:child_process";
 import { appendSourceExcerpts, type SourceDetails } from "./source-excerpts.js";
 
 const CODE_SEARCH_BIN = "code-search";
@@ -98,7 +95,7 @@ export default function (pi: ExtensionAPI) {
       Type.Integer({
         minimum: 0,
         maximum: 10,
-        description: "Maximum matched-node depth for inspect (default: 3).",
+        description: "inspect: maximum matched-node depth (default: 3). outline/symbols: maximum symbol nesting depth, 0 = top level only.",
       }),
     ),
     include: Type.Optional(
@@ -129,7 +126,7 @@ export default function (pi: ExtensionAPI) {
     description: `Analyze code structure using tree-sitter. Extract symbols (functions, classes, methods, types, etc.) from source files.
 
 For a single file: returns all symbols with line numbers and optional signatures.
-For a directory: returns top-level symbols across all supported files (max ${MAX_DIR_FILES} files, or ${MAX_DIR_FILES_FILTERED} when filtering by kind or namePattern).
+For a directory: returns top-level symbols across all supported files (max ${MAX_DIR_FILES} files, or ${MAX_DIR_FILES_FILTERED} when filtering by kind or namePattern). To find where a behavior or concept lives, use \`semantic_search\` rather than outlining directories.
 
 Use "outline" action (default) for a hierarchical tree view and "symbols" for a flat definition list.
 Use "inspect" with exactly one of "line" or "symbol" to look inside a function or other symbol. It shows nested control flow, calls, local bindings, and nested symbols; narrow it with "depth" and "include".
@@ -353,7 +350,7 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
   pi.registerTool({
     name: "find_identifiers",
     label: "Find Identifiers",
-    description: `Find all occurrences of an identifier name in code files using tree-sitter AST parsing. Unlike grep, this only matches actual identifier nodes — it skips strings, comments, and partial matches within other names. Each match is classified as a declaration, read, write, call, or import and includes its enclosing function or method. Use role to filter syntactically. Searches a single file or recursively through a directory (max ${MAX_DIR_FILES} files). This is syntax-aware but does not resolve whether same-named identifiers refer to the same declaration.`,
+    description: `Find all occurrences of an identifier name in code files using tree-sitter AST parsing. Unlike grep, this only matches actual identifier nodes — it skips strings, comments, and partial matches within other names. Each match is classified as a declaration, read, write, call, or import and includes its enclosing function or method. Use role to filter syntactically. Searches a single file or recursively through a directory (up to 100000 files; files that never mention the name are skipped before parsing, so whole repositories are fine). This is syntax-aware but does not resolve whether same-named identifiers refer to the same declaration.`,
     parameters: FindIdentifiersParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -390,7 +387,8 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
 
       if (!stdout.trim() || stdout.includes("No occurrences")) {
         return {
-          content: [{ type: "text", text: `No occurrences of "${params.name}" found in ${rawPath}` }],
+          // Keep the CLI's message: with a role filter it names the roles that do exist.
+          content: [{ type: "text", text: stdout.trim() || `No occurrences of "${params.name}" found in ${rawPath}` }],
           details: { name: params.name, path: rawPath, count: 0, timeMs: elapsed },
         };
       }
@@ -482,250 +480,12 @@ Supported: TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, Swift, Ruby, 
     },
   });
 
-  // ── string_search tool ─────────────────────────────────────────────────
-
-  const StringSearchParams = Type.Object({
-    pattern: Type.String({ description: "Regex pattern to search for (Rust regex syntax)" }),
-    path: Type.String({ description: "File or directory to search in" }),
-    fixedStrings: Type.Optional(
-      Type.Boolean({ description: "Treat pattern as a literal string, not a regex (default: false)" }),
-    ),
-    caseSensitive: Type.Optional(
-      Type.Boolean({ description: "Force case-sensitive search (default: smart-case — case-insensitive unless pattern has uppercase)" }),
-    ),
-    include: Type.Optional(
-      Type.Array(Type.String(), { description: 'Glob patterns to include, e.g. ["*.go", "*.ts"]' }),
-    ),
-    exclude: Type.Optional(
-      Type.Array(Type.String(), { description: 'Glob patterns to exclude, e.g. ["*_test.go", "vendor/**"]' }),
-    ),
-    context: Type.Optional(
-      Type.Number({ description: "Lines of context to show around each match (default: 0)" }),
-    ),
-    maxResults: Type.Optional(
-      Type.Number({ description: "Stop searching each file after this many matching lines (default: 500). Requested trailing context can include additional matches." }),
-    ),
-  });
-
-  pi.registerTool({
-    name: "string_search",
-    label: "String Search",
-    description: `Search for text patterns in files using ripgrep. Results are grouped under file-path headings instead of repeating the path on each line. Headings inside the working directory use relative paths. Matching lines use "line:text"; context lines use "line-text"; "--" separates nonadjacent context groups. No relevance filtering is applied. Searches recursively by default, respects .gitignore, and skips binary files.
-
-Use this for literal text searches: config values, error messages, TODOs, log strings, identifiers in non-code files, etc.
-For code structure (finding functions, classes, types, etc.), use \`code_nav\` instead.
-For finding all occurrences of an identifier in code, use \`find_identifiers\` instead.
-
-Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}.`,
-    parameters: StringSearchParams,
-
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const rawPath = params.path.replace(/^@/, "");
-      const absPath = resolve(ctx.cwd, rawPath);
-
-      const args: string[] = [
-        "--line-number",
-        "--heading",
-        "--with-filename",
-        "--color", "never",
-      ];
-
-      if (params.fixedStrings) args.push("--fixed-strings");
-      if (params.caseSensitive) args.push("--case-sensitive");
-      if (params.context && params.context > 0) args.push("-C", String(params.context));
-
-      const maxResults = params.maxResults ?? 500;
-      args.push("--max-count", String(maxResults));
-
-      if (params.include) {
-        for (const glob of params.include) {
-          args.push("--glob", glob);
-        }
-      }
-      if (params.exclude) {
-        for (const glob of params.exclude) {
-          args.push("--glob", `!${glob}`);
-        }
-      }
-
-      args.push("--", params.pattern, absPath);
-
-      return new Promise((resolvePromise) => {
-        const child = execFile("rg", args, {
-          maxBuffer: 10 * 1024 * 1024,
-          cwd: ctx.cwd,
-          signal: signal ?? undefined,
-        }, (err, stdout, stderr) => {
-          if (err && (err as any).code !== 1 && !signal?.aborted) {
-            resolvePromise({
-              content: [{ type: "text", text: stderr || err.message }],
-              isError: true,
-              details: {},
-            });
-            return;
-          }
-
-          if (!stdout.trim()) {
-            resolvePromise({
-              content: [{ type: "text", text: `No matches for "${params.pattern}" in ${rawPath}` }],
-              details: { pattern: params.pattern, path: rawPath, matchCount: 0 },
-            });
-            return;
-          }
-
-          // Count before shortening headings: a relative filename can itself start with "123:".
-          const matchCount = stdout.split("\n").filter((line) => /^\d+:/.test(line)).length;
-          const cwdPrefix = ctx.cwd.endsWith(sep) ? ctx.cwd : ctx.cwd + sep;
-          // Only headings start with an absolute path; match/context rows start with a line number.
-          const output = stdout.split("\n")
-            .map((line) => line.startsWith(cwdPrefix) ? line.slice(cwdPrefix.length) : line)
-            .join("\n");
-
-          const truncation = truncateHead(output, {
-            maxLines: DEFAULT_MAX_LINES,
-            maxBytes: DEFAULT_MAX_BYTES,
-          });
-
-          let resultText = truncation.content;
-          if (truncation.truncated) {
-            resultText += `\n\n[Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines]`;
-          }
-
-          resolvePromise({
-            content: [{ type: "text", text: resultText }],
-            details: {
-              pattern: params.pattern,
-              path: rawPath,
-              matchCount,
-              truncated: truncation.truncated,
-            },
-          });
-        });
-      });
-    },
-
-    renderCall(args, theme) {
-      let text = theme.fg("toolTitle", theme.bold("string_search "));
-      text += theme.fg("accent", `"${args.pattern}"`);
-      text += " " + theme.fg("muted", args.path);
-      if (args.include) text += theme.fg("dim", ` include=${args.include.join(",")}`);
-      if (args.exclude) text += theme.fg("dim", ` exclude=${args.exclude.join(",")}`);
-      return new Text(text, 0, 0);
-    },
-
-    renderResult(result, { expanded }, theme) {
-      const details = result.details as { matchCount?: number; truncated?: boolean } | undefined;
-
-      if (result.isError) {
-        const errText = result.content[0];
-        return new Text(theme.fg("error", errText?.type === "text" ? errText.text : "Error"), 0, 0);
-      }
-
-      if (!details || details.matchCount === 0) {
-        return new Text(theme.fg("dim", "No matches"), 0, 0);
-      }
-
-      let text = theme.fg("success", `${details.matchCount} matches`);
-      if (details.truncated) {
-        text += " " + theme.fg("warning", "(truncated)");
-      }
-
-      if (expanded) {
-        const content = result.content[0];
-        if (content?.type === "text") {
-          const lines = content.text.split("\n").slice(0, 30);
-          for (const line of lines) {
-            text += "\n" + theme.fg("dim", line);
-          }
-          const totalLines = content.text.split("\n").length;
-          if (totalLines > 30) {
-            text += `\n${theme.fg("muted", `... ${totalLines - 30} more lines`)}`;
-          }
-        }
-      }
-
-      return new Text(text, 0, 0);
-    },
-  });
-
-  // ── System prompt & grep/rg blocking (unchanged) ───────────────────────
+  // ── System prompt ──────────────────────────────────────────────────
 
   pi.on("before_agent_start", async (event) => {
-    const instruction = `\n\n**IMPORTANT: ALWAYS use \`code_nav\` as the FIRST tool for exploring code structure** (finding symbols, types, interfaces, functions, classes, enums, methods, etc.). For single files, \`code_nav\` shows all nested symbols. For directories, it shows top-level symbols — if you need inner/nested symbols, call \`code_nav\` on the specific file. Use \`code_nav\` action \`inspect\` to look inside a function, and action \`scope\` to identify the enclosing symbols at a line. Use \`find_identifiers\` to find occurrences of a name across files, classified as declarations, reads, writes, calls, or imports with enclosing symbols (syntax-aware but not semantic resolution). \`grep\` and \`rg\` are NOT available in bash — use the \`string_search\` tool for text/pattern searches (config values, error strings, TODOs, etc.). Use \`code_nav\` for structure, \`find_identifiers\` for usage search, \`string_search\` for text pattern searches, and \`read\` for file contents.\n\nWhen you need to filter command output, \`rg\` is allowed after a pipe (e.g. \`cmd | rg pattern\`). \`grep\` is not available.`;
+    const instruction = `\n\nOnce you know where to look, use \`code_nav\` for structure: outline a file before reading it, action \`inspect\` to look inside one function, action \`scope\` for the symbols enclosing a line. Use \`find_identifiers\` for every occurrence of an exact name; it skips strings and comments, labels each hit declaration, read, write, call or import, and names the enclosing function, so prefer it to grep for identifiers. Outlining a whole directory is rarely the best first step: if you don't know where something lives, use \`semantic_search\`. For text that is not an identifier (log and error messages, config values, comments) use \`rg\` in bash.`;
     return {
       systemPrompt: event.systemPrompt + instruction,
     };
   });
-
-  pi.on("tool_call", async (event) => {
-    if (!isToolCallEventType("bash", event)) return;
-
-    const cmd = event.input.command;
-    if (!cmd) return;
-
-    if (/\bgrep\b/.test(cmd)) {
-      return {
-        block: true,
-        reason:
-          `BLOCKED: grep is not available. Use the \`string_search\` tool for text pattern searches, ` +
-          `or \`rg\` after a pipe to filter command output (e.g. \`cmd | rg pattern\`).`,
-      };
-    }
-
-    if (!/\b(rg|ripgrep)\b/.test(cmd)) {
-      return;
-    }
-
-    if (!isStandaloneGrep(cmd)) {
-      return;
-    }
-
-    return {
-      block: true,
-      reason:
-        `BLOCKED: rg for file searches — use the \`string_search\` tool for text pattern searches, ` +
-        `\`code_nav\` for code structure, or \`find_identifiers\` for identifier usage. ` +
-        `rg is allowed after a pipe (e.g. \`cmd | rg pattern\`).`,
-    };
-  });
-}
-
-// ─── grep/rg pipe detection (unchanged) ─────────────────────────────────
-
-const GREP_BINS = new Set(["grep", "rg", "ripgrep"]);
-
-function isStandaloneGrep(cmd: string): boolean {
-  const tokens = parseShell(cmd);
-
-  let afterPipe = false;
-  let atCommandStart = true;
-
-  for (const token of tokens) {
-    if (typeof token === "object" && token !== null && "op" in token) {
-      const op = token.op;
-      if (op === "|") {
-        afterPipe = true;
-        atCommandStart = true;
-      } else {
-        if (op === "&&" || op === "||" || op === ";") {
-          afterPipe = false;
-          atCommandStart = true;
-        }
-      }
-      continue;
-    }
-
-    if (typeof token === "string") {
-      if (atCommandStart) {
-        const basename = token.split("/").pop() ?? token;
-        if (GREP_BINS.has(basename) && !afterPipe) {
-          return true;
-        }
-        atCommandStart = false;
-      }
-      continue;
-    }
-  }
-
-  return false;
 }
