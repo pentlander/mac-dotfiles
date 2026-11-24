@@ -83,3 +83,4 @@ if status is-interactive
 
     abbr -a tf 'terraform'
 end
+direnv hook fish | source

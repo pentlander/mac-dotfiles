@@ -6,3 +6,7 @@
 .pi/agent/extensions/.cmux-session.lock
 .pi/agent/extensions/cmux-session.ts
 .code-search-cache/
+.pi/agent/settings.json
+.pi/agent/mcp-auth.json
+.pi/agent/models-store.json
+.pi/agent/trust.json
