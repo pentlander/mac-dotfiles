@@ -25,6 +25,9 @@ import type { SourceDetails } from "../tree-sitter-nav/source-excerpts.js";
 
 const CODE_SEARCH_BIN = "code-search";
 const CODE_SEARCH_TIMEOUT_MS = 120_000;
+// Indexing stops starting new files after this long so the search can still
+// answer within the timeout; the next search carries on.
+const INDEX_BUDGET_SECONDS = 60;
 const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const LOG_DIR = join(homedir(), ".cache", "semantic-search");
@@ -229,7 +232,7 @@ For exact identifier search, use \`find_identifiers\` instead.
 For literal text (log messages, config values, comments), use \`rg\` in bash.
 For code structure exploration, use \`code_nav\` instead.
 
-A single global database stores all repositories, while each search remains scoped to the requested workspace. jj workspaces reuse identical file snapshots, so indexing a second workspace only processes files that actually differ. The first query for a repository triggers resumable batched indexing; large repositories may require retrying after the tool timeout. Subsequent queries use incremental updates. Diagnostic logs are written to ~/.cache/semantic-search/search.log.
+Each repository has one index, shared by its jj workspaces and git worktrees; searches only return files from the current workspace. Indexing a new workspace only parses and embeds files that differ from versions already indexed. Each search first updates the index for changed files. If a large first index runs out of time, the search returns what is indexed so far with a note saying so; searching again continues the indexing. Diagnostic logs are written to ~/.cache/semantic-search/search.log.
 
 Set includeSource=true to bundle up to 5 bounded current-file spans in ranked order (120 lines/8 KiB each, 400 lines/16 KiB total). Missing end lines are omitted, not guessed. Best-effort lookup-time change checks are not an atomic index snapshot or proof that cached locations are current. Omissions are explicit; use code_nav/read to investigate stale locations. Combined output is capped at 2000 lines/50 KiB. Defaults are unchanged.`,
     parameters: SearchParams,
@@ -265,6 +268,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
         "--path", targetDir,
         "--top-k", String(topK),
         "--threshold", String(threshold),
+        "--index-budget", String(INDEX_BUDGET_SECONDS),
       ];
       if (params.language) {
         args.push("--language", params.language);
@@ -284,6 +288,11 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
       });
       const { stdout } = run;
       const searchTimeMs = Math.round(performance.now() - searchStart);
+      const incompleteNote = run.stderr
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.startsWith("Index incomplete:"));
+      const withNote = (text: string) => (incompleteNote ? `${text}\n\n${incompleteNote}` : text);
 
       if (!run.ok) {
         const errMsg = formatRunFailure(run);
@@ -299,7 +308,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
 
       if (!stdout.trim()) {
         return {
-          content: [{ type: "text", text: `No results for "${queryLabel}"` }],
+          content: [{ type: "text", text: withNote(`No results for "${queryLabel}"`) }],
           details: mkDetails({ searchTimeMs }),
         };
       }
@@ -325,7 +334,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
 
       if (results.length === 0) {
         return {
-          content: [{ type: "text", text: `No results for "${queryLabel}"` }],
+          content: [{ type: "text", text: withNote(`No results for "${queryLabel}"`) }],
           details: mkDetails({ searchTimeMs }),
         };
       }
@@ -366,7 +375,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
       }
 
       return {
-        content: [{ type: "text", text: resultText }],
+        content: [{ type: "text", text: withNote(resultText) }],
         details,
       };
     },
