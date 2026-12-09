@@ -20,7 +20,7 @@ import { isSafeCommand } from "./utils.js";
 const PLAN_MODE_TOOLS = [
 	"read", "bash", "write", "edit", "grep", "find", "ls",
 	// Read-only extension tools
-	"code_nav", "find_identifiers", "semantic_search", "history_lookup", "jb_symbol", "jb_problems",
+	"code_nav", "find_identifiers", "semantic_search", "commit_search", "history_lookup", "jb_symbol", "jb_problems",
 	// Durable plan bookkeeping is allowed, like editing a design document.
 	"goal_plan", "auto_review",
 ];

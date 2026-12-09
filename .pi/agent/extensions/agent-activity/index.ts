@@ -125,6 +125,7 @@ export function describeToolActivity(toolName: string, rawArgs: unknown): string
     case "code_nav": return `Inspecting${suffix}`;
     case "find_identifiers": return `Finding symbols${target ? ` in ${target}` : ""}`;
     case "semantic_search": return `Searching code${target ? ` in ${target}` : ""}`;
+    case "commit_search": return `Searching commit history${target ? ` in ${target}` : ""}`;
     case "bash": return "Running shell command";
     case "bg_watch": return "Waiting for background job";
     case "bg_status":

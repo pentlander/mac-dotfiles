@@ -2,7 +2,8 @@
 
 `code-search` (on PATH) is a tree-sitter and embedding code navigator. Run it through Bash as the FIRST tool when exploring code, instead of Grep, Glob, grep or rg:
 
-- Concepts, "where is X handled", anything where you don't yet know the file: `code-search search "query" ["another phrasing"] --path <dir> --top-k 10`. It updates its index on each call; the first call in a large repository can take a minute.
+- Concepts, "where is X handled", anything where you don't yet know the file: `code-search search "query" ["another phrasing"] --path <dir> --top-k 10 --index-budget 90`. It updates its index on each call. The first call in a large repository can take minutes; `--index-budget` makes it answer from what is indexed so far (it says "Index incomplete" on stderr), and the next call continues.
+- History, "when or why did X change", "which PR added Y": `code-search commits "query" [--path <dir>] [--author name] [--since 2026-11] --index-budget 90`. It searches the upstream trunk's commits (origin/HEAD, else origin/main or origin/master) by title, message and directories touched, not diffs, and never local commits. Then `git show <hash>`. For an exact string in messages use `git log --grep`; for when a line of code appeared use `git log -S`. Ranking is by meaning, so a vague query can surface an older commit on the same topic: name the specific library, service or feature, add `--since` when the question implies a recent change, and try another phrasing before concluding no such commit exists.
 - Structure of a file you have found: `code-search symbols <file> --signatures` (`--depth 0` for top level only). Don't outline whole directories to find something; search instead.
 - Inside one function: `code-search symbols <file> --action inspect --symbol Type::method` (narrow with `--include calls,locals,control_flow,nested_symbols`)
 - Which symbol encloses a line: `code-search symbols <file> --action scope --line N`

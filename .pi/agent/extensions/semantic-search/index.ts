@@ -187,6 +187,48 @@ function formatRunFailure(run: CodeSearchRun): string {
   return parts.join("\n") || "Unknown code-search failure";
 }
 
+/** Shared result rendering for semantic_search and commit_search. */
+function renderRankedResult(result: any, { expanded, isPartial }: any, theme: any, context: any) {
+  const details = result.details as { resultCount: number; searchTimeMs: number; isError?: boolean } | undefined;
+
+  if (isPartial) {
+    const content = result.content[0];
+    const msg = content?.type === "text" ? content.text : "Searching...";
+    return new Text(theme.fg("warning", msg), 0, 0);
+  }
+
+  if (context.isError || details?.isError) {
+    const errText = result.content[0];
+    return new Text(
+      theme.fg("error", errText?.type === "text" ? errText.text : "Error"),
+      0, 0,
+    );
+  }
+
+  if (!details || details.resultCount === 0) {
+    return new Text(theme.fg("dim", "No results"), 0, 0);
+  }
+
+  let text = theme.fg("success", `${details.resultCount} results`);
+  text += theme.fg("dim", ` ${details.searchTimeMs}ms`);
+
+  if (expanded) {
+    const content = result.content[0];
+    if (content?.type === "text") {
+      const lines = content.text.split("\n").slice(0, 30);
+      for (const line of lines) {
+        text += "\n" + theme.fg("dim", line);
+      }
+      const totalLines = content.text.split("\n").length;
+      if (totalLines > 30) {
+        text += `\n${theme.fg("muted", `... ${totalLines - 30} more lines`)}`;
+      }
+    }
+  }
+
+  return new Text(text, 0, 0);
+}
+
 export default function (pi: ExtensionAPI) {
   // ── semantic_search tool ─────────────────────────────────────────────
 
@@ -390,46 +432,131 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
       return new Text(text, 0, 0);
     },
 
-    renderResult(result, { expanded, isPartial }, theme, context) {
-      const details = result.details as SearchDetails | undefined;
+    renderResult: renderRankedResult,
+  });
 
-      if (isPartial) {
-        const content = result.content[0];
-        const msg = content?.type === "text" ? content.text : "Searching...";
-        return new Text(theme.fg("warning", msg), 0, 0);
+  // ── commit_search tool ───────────────────────────────────────────────
+
+  const CommitParams = Type.Object({
+    query: Type.Union([
+      Type.String({ description: "What the change did or why, in natural language" }),
+      Type.Array(Type.String(), {
+        description: "Multiple phrasings — results are merged, keeping the best score per commit",
+      }),
+    ], {
+      description: "e.g. 'switch sign-in to passkeys' or ['volume resize without downtime', 'online disk growth']",
+    }),
+    path: Type.Optional(Type.String({ description: "Only commits that touched this file or directory" })),
+    author: Type.Optional(Type.String({ description: "Only commits whose author name contains this text" })),
+    since: Type.Optional(Type.String({ description: "Only commits on or after this date: 2026-11-01, or a prefix such as 2026-11" })),
+    top_k: Type.Optional(Type.Number({ description: "Number of results to return (default: 10)" })),
+  });
+
+  interface CommitSearchResult {
+    hash: string;
+    date: string;
+    author: string;
+    title: string;
+    summary: string;
+    dirs: string;
+    files_changed: number;
+    score: number;
+  }
+
+  pi.registerTool({
+    name: "commit_search",
+    label: "Commit Search",
+    description: `Search the repository's upstream trunk history (origin/HEAD, else origin/main or origin/master) by meaning. Each commit is indexed by its title, the first paragraph of its message and the directories it touched; diffs are not indexed, and local or unpushed commits are not included.
+
+Use it for history questions: when or why something changed, which PR introduced a behavior, what changed in a package around some feature. Each result gives the hash, date, author, title, a summary and the directories touched; run \`git show <hash>\` to see the change itself.
+
+For an exact string in commit messages, use \`git log --grep\` in bash; to find when a line of code appeared or disappeared, use \`git log -S\`.
+
+Ranking is by meaning, so a vague question can rank an older commit on the same topic above the one you want. Name the specific thing in the query (the library, service or feature), set \`since\` when the question implies a recent change ("recently", "moved to", "switched from"), and set \`author\` when you know who made it. \`path\` only separates commits that touched different directories. If the commit you expect isn't in the results, try another phrasing before concluding it doesn't exist.
+
+The first search in a repository embeds its trunk history (about 100 commits a second). If that runs out of time, results come from what is indexed so far with a note saying so, and searching again continues. Later searches only embed new trunk commits.`,
+    parameters: CommitParams,
+
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const queries = Array.isArray(params.query) ? params.query : [params.query];
+      const queryLabel = queries.length === 1 ? queries[0] : `${queries.length} queries`;
+      const started = performance.now();
+      const mkDetails = (overrides: Record<string, unknown> = {}) => ({
+        query: queryLabel, path: params.path ?? "", resultCount: 0, searchTimeMs: 0, ...overrides,
+      });
+
+      const args = [
+        "commits",
+        "--json",
+        "--index-budget", String(INDEX_BUDGET_SECONDS),
+        "--top-k", String(params.top_k ?? 10),
+      ];
+      if (params.path) args.push("--path", resolve(ctx.cwd, params.path.replace(/^@/, "")));
+      if (params.author) args.push("--author", params.author);
+      if (params.since) args.push("--since", params.since);
+      args.push("--", ...queries);
+
+      const run = await runCodeSearch(args, ctx.cwd, signal, (message) => {
+        onUpdate?.({
+          content: [{ type: "text", text: message }],
+          details: mkDetails({ searchTimeMs: Math.round(performance.now() - started) }),
+        });
+      });
+      const searchTimeMs = Math.round(performance.now() - started);
+      if (!run.ok) {
+        return {
+          content: [{ type: "text", text: `Commit search failed: ${formatRunFailure(run)}\nLog: ${LOG_PATH}` }],
+          isError: true,
+          details: mkDetails({ isError: true, searchTimeMs, logPath: LOG_PATH }),
+        };
+      }
+      const note = run.stderr.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith("Index incomplete:"));
+      const withNote = (text: string) => (note ? `${text}\n\n${note}` : text);
+
+      let results: CommitSearchResult[];
+      try {
+        results = JSON.parse(run.stdout || "[]");
+        if (!Array.isArray(results)) throw new Error("expected a JSON array");
+      } catch (error) {
+        const diagnostic = error instanceof Error ? error.message : String(error);
+        appendSearchLog(`[${new Date().toISOString()}] COMMIT JSON PARSE FAILURE: ${diagnostic}\n${run.stdout.slice(0, 2000)}\n`);
+        return {
+          content: [{ type: "text", text: `Failed to parse commit search results: ${diagnostic}\nLog: ${LOG_PATH}` }],
+          isError: true,
+          details: mkDetails({ isError: true, searchTimeMs, logPath: LOG_PATH }),
+        };
+      }
+      if (results.length === 0) {
+        return {
+          content: [{ type: "text", text: withNote(`No commits found for "${queryLabel}"`) }],
+          details: mkDetails({ searchTimeMs }),
+        };
       }
 
-      if (context.isError || details?.isError) {
-        const errText = result.content[0];
-        return new Text(
-          theme.fg("error", errText?.type === "text" ? errText.text : "Error"),
-          0, 0,
-        );
+      const lines = [`Commits for ${queries.map((q) => `"${q}"`).join(", ")} (${searchTimeMs}ms):`, ""];
+      for (const r of results) {
+        lines.push(`${r.score.toFixed(2)}  ${r.hash.slice(0, 10)}  ${r.date.slice(0, 10)}  ${r.author}  ${r.title}`);
+        if (r.summary) lines.push(`      ${r.summary}`);
+        lines.push(`      Changed: ${r.dirs}${r.files_changed > 0 ? ` (${r.files_changed} files)` : ""}`);
       }
+      const truncation = truncateHead(lines.join("\n"), { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES });
+      return {
+        content: [{ type: "text", text: withNote(truncation.content + (truncation.truncated ? "\n\n[Output truncated]" : "")) }],
+        details: mkDetails({ resultCount: results.length, searchTimeMs }),
+      };
+    },
 
-      if (!details || details.resultCount === 0) {
-        return new Text(theme.fg("dim", "No results"), 0, 0);
-      }
-
-      let text = theme.fg("success", `${details.resultCount} results`);
-      text += theme.fg("dim", ` ${details.searchTimeMs}ms`);
-
-      if (expanded) {
-        const content = result.content[0];
-        if (content?.type === "text") {
-          const lines = content.text.split("\n").slice(0, 30);
-          for (const line of lines) {
-            text += "\n" + theme.fg("dim", line);
-          }
-          const totalLines = content.text.split("\n").length;
-          if (totalLines > 30) {
-            text += `\n${theme.fg("muted", `... ${totalLines - 30} more lines`)}`;
-          }
-        }
-      }
-
+    renderCall(args, theme) {
+      let text = theme.fg("toolTitle", theme.bold("commit_search "));
+      const queries = Array.isArray(args.query) ? args.query : [args.query];
+      text += theme.fg("accent", queries.map((q: string) => `"${q}"`).join(", "));
+      if (args.path) text += " " + theme.fg("muted", args.path);
+      if (args.author) text += theme.fg("dim", ` --author=${args.author}`);
+      if (args.since) text += theme.fg("dim", ` --since=${args.since}`);
       return new Text(text, 0, 0);
     },
+
+    renderResult: renderRankedResult,
   });
 
   // ── /reindex command ──────────────────────────────────────────────────
@@ -465,7 +592,7 @@ Set includeSource=true to bundle up to 5 bounded current-file spans in ranked or
 
   pi.on("before_agent_start", async (event) => {
     return {
-      systemPrompt: event.systemPrompt + `\n\nUse \`semantic_search\` first whenever you don't yet know where the relevant code lives: questions about behavior or concepts ("how are retries limited", "where is a workload's IP allocated", "authentication handling") rather than a known name or file. One call usually beats outlining directories or text-searching for guessed keywords, and it returns ranked functions and types with line ranges you can read directly. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. Set includeSource=true when you need bounded current-file source alongside the ranked locations; cached locations are not a verified snapshot. Once you have an exact name, use \`find_identifiers\` for its occurrences; use \`code_nav\` for the structure of a file you have found; use \`rg\` in bash only for literal text.`,
+      systemPrompt: event.systemPrompt + `\n\nUse \`semantic_search\` first whenever you don't yet know where the relevant code lives: questions about behavior or concepts ("how are retries limited", "where is a workload's IP allocated", "authentication handling") rather than a known name or file. One call usually beats outlining directories or text-searching for guessed keywords, and it returns ranked functions and types with line ranges you can read directly. Pass multiple queries as an array to cover different phrasings in a single call — e.g. query: ["rate limiting", "request throttling", "quota enforcement"]. Results are merged and deduplicated. Set includeSource=true when you need bounded current-file source alongside the ranked locations; cached locations are not a verified snapshot. Once you have an exact name, use \`find_identifiers\` for its occurrences; use \`code_nav\` for the structure of a file you have found; use \`rg\` in bash only for literal text. For history questions (when or why something changed, which PR introduced it), use \`commit_search\` over the upstream trunk's commit messages, then \`git show\` the hashes it returns.`,
     };
   });
 }
