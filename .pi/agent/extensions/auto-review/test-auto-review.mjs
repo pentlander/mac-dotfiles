@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -15,7 +15,7 @@ const jiti = createJiti(import.meta.url, { alias: {
 } });
 const extension = await jiti.import('./index.ts', { default: true });
 const { DEFAULTS, validateConfig, configure } = await jiti.import('./config.ts');
-const { hasTitleAndBody, selectChanges, snapshot, changeEvidence, identities } = await jiti.import('./jj.ts');
+const { hasTitleAndBody, selectChanges, snapshot, changeEvidence, identities, scanRoots, dupesEvidence } = await jiti.import('./jj.ts');
 const { runReviewer, parseReview } = await jiti.import('./reviewer.ts');
 const { createAssistantMessageEventStream } = await import(root + '/node_modules/@earendil-works/pi-ai/dist/index.js');
 const id = 'k'.repeat(32), id2 = 'l'.repeat(32);
@@ -236,6 +236,44 @@ test('real disposable jj repo pins diffs and validates selected title/body', asy
     writeFileSync(join(cwd, 'source.txt'), 'updated\n'); const after = await snapshot(pi, { cwd });
     assert.notDeepEqual(identities(before), identities(after));
     const evidence = await changeEvidence(pi, { cwd }, before[0]); assert.match(evidence, /\+initial/); assert.doesNotMatch(evidence, /\+updated/);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+test('duplicate scans cover the outermost project of each changed file', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-review-roots-'));
+  try {
+    for (const dir of ['packages/storage/crates/a', 'packages/storage/crates/b', 'packages/web/src', 'docs']) mkdirSync(join(cwd, dir), { recursive: true });
+    writeFileSync(join(cwd, 'packages/storage/Cargo.toml'), ''); writeFileSync(join(cwd, 'packages/storage/crates/a/Cargo.toml'), '');
+    writeFileSync(join(cwd, 'packages/web/package.json'), '{}');
+    assert.deepEqual(scanRoots(cwd, ['packages/storage/crates/a/src/lib.rs', 'packages/storage/crates/b/x.rs', 'packages/web/src/a.ts', 'docs/x.md']),
+      ['docs', 'packages/storage', 'packages/web']);
+    writeFileSync(join(cwd, 'package.json'), '{}');
+    assert.deepEqual(scanRoots(cwd, ['docs/x.md']), ['.']);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+test('the pinned evidence reports a change that copies an existing function', async t => {
+  try { execFileSync('code-search', ['dupes', '--help'], { stdio: 'ignore' }); } catch { return t.skip('code-search is not installed'); }
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-review-dupes-'));
+  const run = (...args) => execFileSync('jj', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const pi = { async exec(cmd, args, options) { try { return { stdout: execFileSync(cmd, args, { ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), code: 0, killed: false }; }
+    catch (e) { return { stdout: '', stderr: e.stderr, code: e.status ?? 1, killed: false }; } } };
+  const helper = name => `pub fn ${name}(dir: &Path) -> Store {
+    let store = Store::open_with(dir.join("store"), Config { chunk_size: 16 * 1024, direct_io: false })
+        .expect("open store");
+    store.register("blocks").expect("register");
+    store.set_quota(Quota::bytes(1 << 30)).expect("quota");
+    store
+}
+`;
+  try {
+    run('git', 'init', '.'); writeFileSync(join(cwd, 'store.rs'), helper('open_store'));
+    run('describe', '-m', 'Base\n\nThe helper.'); run('new', '-m', 'Copy\n\nA second copy.');
+    writeFileSync(join(cwd, 'other.rs'), helper('fresh_store'));
+    const [copy] = await snapshot(pi, { cwd });
+    const evidence = await dupesEvidence(pi, { cwd }, copy);
+    assert.match(evidence, /Duplicate-code scan/); assert.match(evidence, /other\.rs:1 +fresh_store/); assert.match(evidence, /store\.rs:1 +open_store/);
+    run('new');
+    writeFileSync(join(cwd, 'notes.txt'), 'unrelated\n'); const [notes] = await snapshot(pi, { cwd });
+    assert.equal(await dupesEvidence(pi, { cwd }, notes), '');
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 test('installed AgentSession settles an ordinary draft without review, then reviews only an explicit checkpoint', async () => {

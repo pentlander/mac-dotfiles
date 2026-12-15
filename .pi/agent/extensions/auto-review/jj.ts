@@ -64,5 +64,47 @@ export async function changeEvidence(pi: ExtensionAPI, ctx: ExtensionContext, ch
   if (result.code !== 0 || result.killed) throw Error("Cannot read pinned jj diff");
   // A partial diff must never be mistaken for a complete review.
   if (Buffer.byteLength(result.stdout) > 160 * 1024) throw Error("Diff exceeds 160 KiB; split the change before explicit review");
-  return `Change ID: ${change.id}\nPinned commit: ${change.commit}\nDescription:\n${change.description}\nDiff:\n${result.stdout}`;
+  const dupes = await dupesEvidence(pi, ctx, change, signal);
+  return `Change ID: ${change.id}\nPinned commit: ${change.commit}\nDescription:\n${change.description}\nDiff:\n${result.stdout}${dupes}`;
+}
+
+const MANIFESTS = ["Cargo.toml", "package.json", "deno.json", "go.mod", "pyproject.toml", "pom.xml", "build.gradle",
+  "build.gradle.kts", "mix.exs", "Gemfile"];
+
+/** Directories to scan for copies of changed code: for each changed file, its
+ * outermost enclosing project (the highest directory below `cwd` with a
+ * manifest), so copies in sibling crates or packages are found too. */
+export function scanRoots(cwd: string, files: string[]): string[] {
+  const roots = new Set<string>();
+  for (const file of files) {
+    let best = "";
+    for (let dir = dirname(file); dir !== "." && dir !== "/" && dir !== ""; dir = dirname(dir)) {
+      if (MANIFESTS.some(m => existsSync(join(cwd, dir, m)))) best = dir;
+    }
+    if (!best && file.includes("/") && !MANIFESTS.some(m => existsSync(join(cwd, m)))) best = file.split("/")[0];
+    roots.add(best || ".");
+  }
+  if (roots.has(".")) return ["."];
+  const sorted = [...roots].sort();
+  return sorted.filter(r => !sorted.some(o => o !== r && r.startsWith(o + "/")));
+}
+
+/** `code-search dupes` findings that touch lines this change (and any later
+ * change up to the working copy) touched, for the reviewer, which cannot run
+ * commands. Optional: without code-search, or on any failure, nothing. */
+export async function dupesEvidence(pi: ExtensionAPI, ctx: ExtensionContext, change: Change, signal?: AbortSignal): Promise<string> {
+  try {
+    const names = await pi.exec("jj", ["--ignore-working-copy", "diff", "-r", change.commit, "--name-only", "--color", "never"],
+      { cwd: ctx.cwd, signal, timeout: 10000 });
+    const files = names.stdout.split("\n").filter(Boolean);
+    if (names.code !== 0 || names.killed || !files.length) return "";
+    const scan = await pi.exec("code-search", ["dupes", ...scanRoots(ctx.cwd, files), `--changed=${change.commit}-`, "--top", "8"],
+      { cwd: ctx.cwd, signal, timeout: 60000 });
+    const first = scan.stdout.split("\n", 1)[0];
+    if (scan.code !== 0 || scan.killed || !/^[1-9]\d* findings/.test(first)) return "";
+    const report = scan.stdout.length > 12000 ? scan.stdout.slice(0, 12000) + "\n… (truncated)" : scan.stdout;
+    return `\nDuplicate-code scan (code-search dupes: copies, near copies and repeated statements that touch lines changed since this change's parent):\n${report}`;
+  } catch {
+    return "";
+  }
 }

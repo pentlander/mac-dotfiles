@@ -69,6 +69,19 @@ Do not implement the fix or test.
 
 You may run focused tests only when they are known not to modify tracked files or snapshots. Record the command and result. If unsure whether a command is non-mutating, do not run it; recommend it instead.
 
+### One instance of a recurring class?
+
+A local patch to a recurring problem invites the next instance. For each fix in the change, ask:
+
+- Does the same defect have siblings: other call sites, handlers, configurations, or copies with the same shape that this change leaves as they were?
+- Has it been fixed before? Check the history of the touched files and of the symptom (`code-search commits`, `jj log`, `git log -S`) where commands are available. A second or third fix of one symptom is a finding in itself.
+- Why did tests and monitoring miss it, and which test or check would catch the next instance?
+- What would make the class impossible: one shared helper instead of copies, a type or constructor that cannot represent the bad state, a check at the boundary, a lint or test over every instance?
+
+For new code, check that the change does not add another copy of existing code. When the pinned evidence includes a duplicate-code scan, treat each finding the change creates or extends as a candidate: recommend reusing or extending the existing helper, or unifying the copies in the same change. When there is no scan, look for the obvious existing helper by name before accepting a new one. Outside automatic review, `code-search dupes <project directory> --changed=<change-id>-` produces the same scan.
+
+Report a recurring class with the systematic fix first, with its rough size, and the local patch as the fallback. Do not report it when the systematic fix is speculative or much larger than the problem; say so in one line instead.
+
 ## 3. Simplifications and refactorings second
 
 After completing the correctness review, inspect the changed code and nearby code for:
@@ -128,7 +141,7 @@ If anything else changed unexpectedly, report it clearly and do not attempt clea
 
 ## Report order
 
-1. **Correctness findings and tests to add**, ordered by severity
+1. **Correctness findings and tests to add**, ordered by severity, including recurring classes and new copies of existing code
 2. **Simplifications and refactorings**
 3. **Comments removed or tightened**
 4. **Checks run or recommended**
